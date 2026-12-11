@@ -6,5 +6,8 @@
   },
   "engines": {
     "node": ">=26.13.1"
+  },
+  "devDependencies": {
+    "jsdom": "26.1.0"
   }
 }
