@@ -252,6 +252,7 @@ test('concurrent manual checks do not issue duplicate requests', () => {
 test('failed manual checks preserve the active cache and allow another check', () => {
   for (const fail of [
     request => request.onerror(new Error('offline')),
+    request => request.onabort(),
     request => request.ontimeout(),
     request => request.onload({ status: 403, responseText: '{"message":"rate limit"}' })
   ]) {
@@ -270,9 +271,11 @@ test('failed manual checks preserve the active cache and allow another check', (
 });
 
 test('warm startup validates cached source only once', () => {
-  const h = runLoader({ [STORAGE.source]: core(), [STORAGE.lastAttempt]: NOW });
-  assert.equal(h.syntaxChecks(), 1);
-  assert.equal(h.runs().length, 1);
+  for (const lastAttempt of [0, NOW]) {
+    const h = runLoader({ [STORAGE.source]: core(), [STORAGE.lastAttempt]: lastAttempt });
+    assert.equal(h.syntaxChecks(), 1);
+    assert.equal(h.runs().length, 1);
+  }
 });
 
 

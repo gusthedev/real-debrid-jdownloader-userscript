@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.3.0
+// @version      7.5.0
 // @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,6 +24,7 @@
 (function () {
   'use strict';
 
+  const CORE_VERSION = '7.5.0';
   const RD_API_BASE = 'https://api.real-debrid.com/rest/1.0';
   const RD_OAUTH_BASE = 'https://api.real-debrid.com/oauth/v2';
   const RD_PUBLIC_CLIENT_ID = 'X245A4XAIBGVM';
@@ -166,23 +167,19 @@
           reject(new RequestError(apiMessage, response.status, apiCode));
         },
         onerror: () => reject(new RequestError('Network error while contacting Real-Debrid.')),
+        onabort: () => reject(new RequestError('The Real-Debrid request was cancelled.')),
         ontimeout: () => reject(new RequestError('Real-Debrid did not respond in time.'))
       });
     });
   }
 
-  function normalizeDownloadUrls(values) {
-    const candidates = Array.isArray(values) ? values : [values];
-    const urls = [];
-    for (const value of candidates) {
-      try {
-        const url = new URL(String(value || ''), location.href);
-        if (url.protocol === 'http:' || url.protocol === 'https:') urls.push(url.href);
-      } catch {
-        // Invalid and non-web links cannot be sent to JDownloader.
-      }
-    }
-    return [...new Set(urls)];
+  function webUrl(value, base) {
+    if (typeof value !== 'string' || !value.trim()) return null;
+    try {
+      const url = new URL(value, base);
+      if (url.protocol === 'https:' || url.protocol === 'http:') return url;
+    } catch { /* Ignore invalid links. */ }
+    return null;
   }
 
   function requestJDownloader(values, options = {}) {
@@ -191,7 +188,8 @@
       source = 'Tampermonkey',
       timeout = REQUEST_TIMEOUT
     } = options;
-    const urls = normalizeDownloadUrls(values);
+    // Callers have already validated, deduplicated and reserved these absolute URLs.
+    const urls = values;
     if (!urls.length && !allowEmpty) {
       return Promise.reject(new RequestError('No valid download links were provided to JDownloader.'));
     }
@@ -227,7 +225,7 @@
               return;
             }
             if (!allowEmpty && interfaceResult !== 'success') {
-              reject(new RequestError('JDownloader received the request but did not accept the download links.', response.status));
+              reject(new RequestError('JDownloader received the request but did not accept the download links.', response.status, 'rejected'));
               return;
             }
             resolve({ status: response.status, finalUrl, interfaceResult });
@@ -280,10 +278,10 @@
 
   function saveOAuthSession(credentials, tokens) {
     const accessToken = String(tokens?.access_token || '');
-    const refreshToken = String(tokens?.refresh_token || GM_getValue(STORAGE.refreshToken, '') || '');
+    const refreshToken = String(tokens?.refresh_token || credentials.refreshToken || '');
     const expiresIn = Number(tokens?.expires_in) || 0;
 
-    if (!credentials.clientId || !credentials.clientSecret || !accessToken || !refreshToken || expiresIn <= 0) {
+    if (!credentials.clientId || !credentials.clientSecret || !accessToken || !refreshToken || !Number.isFinite(expiresIn) || expiresIn <= 0) {
       throw new RequestError('Real-Debrid returned incomplete OAuth credentials.');
     }
 
@@ -346,10 +344,16 @@
           copyField.style.cssText = 'position:fixed;left:-9999px';
           doc.body.appendChild(copyField);
           copyField.select();
-          doc.execCommand('copy');
+          const copied = doc.execCommand('copy');
           copyField.remove();
+          if (!copied) throw new Error('Copy unavailable');
         } catch {
-          // The code remains selectable if clipboard access is unavailable.
+          waiting.textContent = 'Select the code above and copy it manually. Then open Real-Debrid.';
+          button.textContent = 'Open Real-Debrid';
+          if (!button.dataset.manual) {
+            button.dataset.manual = 'true';
+            return;
+          }
         }
         const authorizationTab = popup.open(verificationUrl.href, '_blank');
         if (authorizationTab) {
@@ -361,7 +365,11 @@
       const waiting = doc.createElement('p');
       waiting.textContent = 'Keep this tab open. It will continue automatically after you approve access.';
       waiting.style.cssText = 'margin-top:18px;color:#5f6368';
-      doc.body.append(heading, instructions, code, button, waiting);
+      const cancel = doc.createElement('button');
+      cancel.textContent = 'Cancel';
+      cancel.style.cssText = 'margin-left:12px;padding:12px;border:0;border-radius:7px;cursor:pointer;font:inherit';
+      cancel.addEventListener('click', () => popup.close());
+      doc.body.append(heading, instructions, code, button, cancel, waiting);
       button.focus();
     } catch {
       window.prompt('Copy this Real-Debrid authorization code, then continue:', userCode);
@@ -369,7 +377,7 @@
     }
   }
 
-  async function pollForOAuthCredentials(authorization, generation) {
+  async function pollForOAuthCredentials(authorization, generation, popup) {
     const deviceCode = String(authorization.device_code || '');
     const expiresIn = Number(authorization.expires_in) || 0;
     let interval = Math.max(Number(authorization.interval) || 5, 2) * 1000;
@@ -382,6 +390,7 @@
 
     while (Date.now() < deadline) {
       await delay(interval);
+      if (popup.closed) throw new RequestError('Real-Debrid authorization cancelled.');
       assertCurrentOAuthOperation(generation);
       try {
         const credentials = await requestJson(
@@ -416,8 +425,9 @@
       })}`
     );
     assertCurrentOAuthOperation(generation);
+    if (popup.closed) throw new RequestError('Real-Debrid authorization cancelled.');
     renderOAuthInstructions(popup, authorization);
-    const credentials = await pollForOAuthCredentials(authorization, generation);
+    const credentials = await pollForOAuthCredentials(authorization, generation, popup);
     assertCurrentOAuthOperation(generation);
     const tokens = await postOAuthToken({
       client_id: credentials.clientId,
@@ -426,7 +436,11 @@
       grant_type: RD_DEVICE_GRANT
     });
     assertCurrentOAuthOperation(generation);
-    return saveOAuthSession(credentials, tokens);
+    if (popup.closed) throw new RequestError('Real-Debrid authorization cancelled.');
+    const accessToken = saveOAuthSession(credentials, tokens);
+    // Only a completed device login changes identity. Refreshes retain it.
+    GM_setValue(STORAGE.oauthGeneration, operationId());
+    return { accessToken, generation: currentOAuthGeneration() };
   }
 
   function connectOAuth(popup) {
@@ -482,10 +496,10 @@
   async function getValidAccessToken(authorizationPopup = null) {
     const generation = currentOAuthGeneration();
     const session = readOAuthSession();
-    if (session.accessToken && Date.now() < session.expiresAt - TOKEN_EXPIRY_MARGIN) return session.accessToken;
+    if (session.accessToken && Date.now() < session.expiresAt - TOKEN_EXPIRY_MARGIN) return { accessToken: session.accessToken, generation };
     if (session.clientId && session.clientSecret && session.refreshToken) {
       try {
-        return await refreshOAuthAccessToken();
+        return { accessToken: await refreshOAuthAccessToken(), generation };
       } catch (error) {
         assertCurrentOAuthOperation(generation);
         if (!authorizationPopup || !isInvalidOAuthRefresh(error)) throw error;
@@ -496,8 +510,7 @@
   }
 
   async function requestRealDebrid(url, options = {}, authorizationPopup = null) {
-    const generation = currentOAuthGeneration();
-    let accessToken = await getValidAccessToken(authorizationPopup);
+    let { accessToken, generation } = await getValidAccessToken(authorizationPopup);
     const send = async token => {
       assertCurrentOAuthOperation(generation);
       const response = await requestJson(url, {
@@ -505,7 +518,7 @@
         headers: { ...options.headers, Authorization: `Bearer ${token}` }
       });
       assertCurrentOAuthOperation(generation);
-      return response;
+      return { response, generation };
     };
     try {
       return await send(accessToken);
@@ -517,7 +530,7 @@
       } catch (refreshError) {
         assertCurrentOAuthOperation(generation);
         if (!authorizationPopup || !isInvalidOAuthRefresh(refreshError)) throw refreshError;
-        accessToken = await connectOAuth(authorizationPopup);
+        ({ accessToken, generation } = await connectOAuth(authorizationPopup));
       }
       return send(accessToken);
     }
@@ -584,8 +597,9 @@
     supportedHostsState = state;
     const changed = supportedDomains.size !== state.hosts.length
       || state.hosts.some(host => !supportedDomains.has(host));
+    if (!changed) return;
     supportedDomains = new Set(state.hosts);
-    if (changed && document.body) rescanAllLinks();
+    if (document.body) rescanAllLinks();
   }
 
   function syncSupportedHosts(incoming = null) {
@@ -626,7 +640,6 @@
     } else {
       console.warn('[RD + JD] Add @grant GM_addValueChangeListener to your local loader and reload open pages to enable live supported-host synchronization.');
     }
-    syncSupportedHosts();
   }
 
   async function loadSupportedHosts(forceRefresh = false) {
@@ -666,29 +679,15 @@
     }
   }
 
-  function isSupportedUrl(urlString) {
-    try {
-      const url = new URL(urlString, location.href);
-      if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
-      let hostname = normalizeHostname(url.hostname);
-      while (hostname) {
-        if (supportedDomains.has(hostname)) return true;
-        const dot = hostname.indexOf('.');
-        if (dot === -1) break;
-        hostname = hostname.slice(dot + 1);
-      }
-    } catch {
-      return false;
+  function supportedHost(host) {
+    let hostname = normalizeHostname(host);
+    while (hostname) {
+      if (supportedDomains.has(hostname)) return hostname;
+      const dot = hostname.indexOf('.');
+      if (dot === -1) break;
+      hostname = hostname.slice(dot + 1);
     }
     return false;
-  }
-
-  function collectSupportedLinks(root = document) {
-    const urls = new Set();
-    for (const link of root.querySelectorAll('a[href]')) {
-      if (!urls.has(link.href) && isSupportedUrl(link.href)) urls.add(link.href);
-    }
-    return [...urls];
   }
 
   function formatDuration(milliseconds) {
@@ -731,6 +730,12 @@
     return `${state} (${hosts.length} hosts; updated ${new Date(lastUpdated).toLocaleString()}, ${formatDuration(age)} ago)`;
   }
 
+  function checkEndpoint() {
+    return requestJDownloader([], {
+      allowEmpty: true, source: 'Tampermonkey status check', timeout: JDOWNLOADER_STATUS_TIMEOUT
+    });
+  }
+
   async function showConnectionStatus() {
     const endpointUrl = new URL(config.jdownloaderEndpoint);
     const lines = [
@@ -739,14 +744,10 @@
       `JDownloader endpoint hostname: ${endpointUrl.host}`,
       'JDownloader check: checking…'
     ];
-    console.info(`[RD + JD] ${lines.join('\n')}`);
+    lines.push('Core ' + CORE_VERSION + ' · Live host sync ' + (typeof GM_addValueChangeListener === 'function' ? 'enabled' : 'unavailable'));
 
     try {
-      const response = await requestJDownloader([], {
-        allowEmpty: true,
-        source: 'Tampermonkey status check',
-        timeout: JDOWNLOADER_STATUS_TIMEOUT
-      });
+      const response = await checkEndpoint();
       lines[3] = `JDownloader check: interface reachable (HTTP ${response.status}; ${response.interfaceResult})`;
     } catch (error) {
       lines[3] = `JDownloader check: failed — ${error.message}`;
@@ -754,132 +755,502 @@
     window.alert(lines.join('\n'));
   }
 
+  const LEDGER_KEY = 'rdJd.recent.v1';
+  const RECENT_MS = 30 * 60_000;
+  const groups = new Map();
+  const controlsByButton = new WeakMap();
+  const owners = new WeakMap();
+  const instance = operationId();
+  const hasPanel = typeof document.createElement('div').attachShadow === 'function';
+  const siteKey = 'rdJd.display.' + pageHostname;
+  const canShare = Boolean(globalThis.crypto?.subtle && typeof TextEncoder === 'function');
+  let display = readDisplay();
+  let recent = canShare ? readRecent() : new Map();
+  let expiryTimer;
+  let panel;
+  let lastPage = location.href;
+  const activity = new Map();
+
+  function operationId() {
+    return globalThis.crypto?.randomUUID?.() || Date.now() + '-' + Math.random();
+  }
+
+  function readDisplay() {
+    const mode = GM_getValue(siteKey, 'full');
+    return ['full', 'compact', 'hidden'].includes(mode) ? mode : 'full';
+  }
+
+  function readRecent(prune = false) {
+    const raw = GM_getValue(LEDGER_KEY, []);
+    const now = Date.now();
+    const result = new Map();
+    if (!Array.isArray(raw)) return result;
+    for (const entry of raw) {
+      if (entry && entry.until > now && entry.until <= now + RECENT_MS &&
+          ['sending', 'accepted', 'unknown'].includes(entry.state) &&
+          typeof entry.owner === 'string' && /^[a-f0-9]{64}$/.test(entry.key)) {
+        // A closed tab may have submitted its POST before disappearing.
+        result.set(entry.key, entry.state === 'sending' && entry.busyUntil <= now
+          ? { ...entry, state: 'unknown' } : entry);
+      }
+    }
+    if (prune && result.size < raw.length) GM_setValue(LEDGER_KEY, [...result.values()]);
+    return result;
+  }
+
+  async function fingerprint(url) {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(url));
+    return Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('');
+  }
+
+  function groupFor(url) {
+    let group = groups.get(url);
+    if (!group) {
+      group = { url, pairs: new Set(), rd: '', jd: '', key: '', pending: false };
+      groups.set(url, group);
+      if (canShare) {
+        group.ready = Promise.all([fingerprint(url), fingerprint('local:' + url)]).then(([key, localKey]) => {
+          group.key = key;
+          group.localKey = localKey;
+          if (recent.has(key) || recent.has(localKey)) updateGroup(group);
+        }).catch(() => { /* Local duplicate protection still works. */ });
+      }
+    }
+    return group;
+  }
+
+  function jdState(group) {
+    if (group.pending) return 'sending';
+    return recent.get(group.key)?.state || group.jd;
+  }
+
+  function syncRecent(prune = false) {
+    if (!canShare) return;
+    const previous = recent;
+    recent = readRecent(prune);
+    for (const group of groups.values()) {
+      if ([group.key, group.localKey].some(key => previous.has(key) || recent.has(key))) updateGroup(group, false);
+    }
+    refreshPanel();
+    window.clearTimeout(expiryTimer);
+    if (recent.size) {
+      let next = Infinity;
+      for (const entry of recent.values()) {
+        next = Math.min(next, entry.state === 'sending' ? entry.busyUntil || entry.until : entry.until);
+      }
+      expiryTimer = window.setTimeout(() => syncRecent(true), Math.max(1, next - Date.now() + 5));
+    }
+  }
+
+  // An expiring claim covers the network timeout and a short propagation window.
+  // Only fingerprints and transient results are shared, never addresses or file names.
+  function writeRecent(batch, owner, state, previous) {
+    const values = readRecent();
+    for (const group of batch) {
+      if (!group.key) continue;
+      if (state !== 'sending' && values.get(group.key)?.owner !== owner) continue;
+      values.delete(group.key);
+      if (state === 'release' && previous?.has(group.key)) {
+        values.set(group.key, previous.get(group.key));
+      } else if (state !== 'failed' && state !== 'release') {
+        values.set(group.key, { key: group.key, owner, state,
+          until: Date.now() + RECENT_MS, busyUntil: Date.now() + REQUEST_TIMEOUT + 10_000 });
+      }
+    }
+    const entries = Array.from(values.values());
+    const pending = entries.filter(e => e.state === 'sending');
+    const finished = entries.filter(e => e.state !== 'sending').slice(-500);
+    GM_setValue(LEDGER_KEY, [...finished, ...pending]);
+    syncRecent();
+  }
+
+  function record(group, action, result) {
+    const key = action + group.url;
+    activity.delete(key);
+    activity.set(key, { group, action, result, time: Date.now() });
+    if (activity.size > 100) {
+      const oldest = activity.keys().next().value;
+      const removed = activity.get(oldest);
+      activity.delete(oldest);
+      releaseGroup(removed.group);
+    }
+  }
+
+  function releaseGroup(group) {
+    if (!group.pairs.size && !group.pending && group.rd !== 'unlocking' &&
+        !activity.has('JD' + group.url) && !activity.has('RD' + group.url)) {
+      groups.delete(group.url);
+    }
+  }
+
+  function currentTarget(link) {
+    if (!isAnchorNode(link) || !link.isConnected || !link.hasAttribute('href') ||
+        (link.getAttribute && !link.getAttribute('href')?.trim())) return '';
+    const url = webUrl(link.href, location.href);
+    return url && supportedHost(url.hostname) ? url.href : '';
+  }
+
+  function currentPair(pair) {
+    return injectedControls.get(pair.link) === pair && pair.link.nextSibling === pair.container &&
+      pair.container.isConnected && currentTarget(pair.link) === pair.url;
+  }
+
+  function visible(link) {
+    return !link.closest?.('[hidden],[aria-hidden="true"]') &&
+      (!link.getClientRects || (link.getClientRects().length > 0 && window.getComputedStyle(link).visibility === 'visible'));
+  }
+
+  function present(group, includeHidden = true) {
+    for (const pair of group.pairs) {
+      if (currentPair(pair) && (includeHidden || visible(pair.link))) return true;
+    }
+    return false;
+  }
+
+  function pageLinks() {
+    return [...groups.values()].filter(group => group.pairs.size && present(group));
+  }
+
+  function readyToSend(group) {
+    return !['sending', 'accepted', 'unknown'].includes(jdState(group));
+  }
+
+  async function sendGroups(batch, { single = null, retry = false, hidden = new Set() } = {}) {
+    const matches = group => single ? currentPair(single) : present(group, hidden.has(group.url));
+    if (!batch.length || batch.some(g => !matches(g) || g.pending || jdState(g) === 'sending')) {
+      notify('Links changed or are already being sent. Review the selection.');
+      return;
+    }
+    const prior = jdState(batch[0]);
+    const resend = single && ['unknown', 'accepted'].includes(prior);
+    if (resend && !window.confirm(prior === 'unknown'
+        ? 'Delivery is uncertain. Check JDownloader first. Send again anyway?'
+        : 'JDownloader already accepted this link. Send it again?')) return;
+    if (!resend && batch.some(group => !readyToSend(group) || (retry && jdState(group) !== 'failed'))) return;
+
+    const claim = {};
+    let submitted = false;
+    for (const group of batch) {
+      group.pending = true;
+      updateGroup(group, false);
+    }
+    refreshPanel();
+    try {
+      if (canShare && !await reserve(batch, false, claim, resend ? prior : '')) {
+        notify('Another tab has handled a selected link. Review its status.');
+        return;
+      }
+      if (batch.some(group => !matches(group))) {
+        notify('A selected link changed. Review the current page links.');
+        return;
+      }
+      submitted = true;
+      let result;
+      try {
+        const response = await requestJDownloader(batch.map(group => group.url));
+        result = 'accepted';
+        notify(batch.length + ' unique supported link' + (batch.length === 1 ? ' was' : 's were') +
+          ' accepted by JDownloader (HTTP ' + response.status + '; ' + response.interfaceResult + ').',
+          'JDownloader accepted ' + batch.length + (batch.length === 1 ? ' link.' : ' links.'));
+      } catch (error) {
+        result = error.apiCode === 'rejected' ? 'failed' : 'unknown';
+        notify('The links could not be sent to JDownloader.\n\n' + error.message,
+          result === 'failed' ? 'JDownloader rejected the request. Retry when ready.' :
+            'Delivery unknown. Check JDownloader before resending.', true);
+      }
+      for (const group of batch) {
+        group.jd = result;
+        record(group, 'JD', result);
+      }
+      finishClaim(claim, result);
+    } catch {
+      notify(submitted ? 'Check JDownloader before resending.' : 'Could not reserve links. Please retry.', undefined, true);
+    } finally {
+      if (!submitted) finishClaim(claim, 'release');
+      for (const group of batch) {
+        group.pending = false;
+        updateGroup(group, false);
+        releaseGroup(group);
+      }
+      refreshPanel();
+    }
+  }
+
   async function sendPageLinksToJDownloader() {
     try {
-      await loadSupportedHosts();
-    } catch (error) {
-      window.alert(`Supported links could not be identified.\n\n${error.message}`);
-      return;
-    }
-
-    const urls = collectSupportedLinks();
-    if (!urls.length) {
-      window.alert('No unique Real-Debrid-supported links were found on this page.');
-      return;
-    }
-    const endpointHost = new URL(config.jdownloaderEndpoint).host;
-    if (!window.confirm(`Send ${urls.length} unique supported link${urls.length === 1 ? '' : 's'} from this page to JDownloader at ${endpointHost}?`)) return;
-
-    try {
-      const response = await requestJDownloader(urls);
-      window.alert(`${urls.length} unique supported link${urls.length === 1 ? ' was' : 's were'} accepted by JDownloader (HTTP ${response.status}; ${response.interfaceResult}).`);
-    } catch (error) {
-      window.alert(`The page links could not be sent to JDownloader.\n\n${error.message}`);
-    }
-  }
-
-  function setButtonState(button, text, disabled) {
-    button.textContent = text;
-    button.disabled = disabled;
-    button.style.opacity = disabled ? '0.65' : '1';
-  }
-
-  function createButton(text, label) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.textContent = text;
-    button.title = label;
-    button.setAttribute('aria-label', label);
-    button.style.cssText = [
-      'all:initial', 'box-sizing:border-box', 'display:inline-flex', 'align-items:center',
-      'justify-content:center', 'width:25px', 'height:25px', 'padding:0',
-      'border:1px solid rgba(127,127,127,.45)', 'border-radius:5px',
-      'background:rgba(127,127,127,.12)', 'cursor:pointer',
-      'font-family:system-ui,sans-serif', 'font-size:14px', 'line-height:1',
-      'vertical-align:middle', 'user-select:none', '-webkit-user-select:none'
-    ].join(';');
-    return button;
-  }
-
-  function extractDownloadUrls(response) {
-    const results = Array.isArray(response) ? response : [response];
-    const urls = results
-      .map(item => item?.download)
-      .filter(value => typeof value === 'string')
-      .filter(value => {
-        try {
-          const protocol = new URL(value).protocol;
-          return protocol === 'http:' || protocol === 'https:';
-        } catch {
-          return false;
-        }
-      });
-    return [...new Set(urls)];
-  }
-
-  function showMultipleDownloads(popup, urls) {
-    try {
-      const doc = popup.document;
-      doc.title = 'Real-Debrid downloads';
-      doc.body.replaceChildren();
-      doc.body.style.cssText = 'font:16px system-ui,sans-serif;padding:32px;color:#222;background:#fff';
-      const heading = doc.createElement('h1');
-      heading.textContent = 'Real-Debrid returned multiple downloads';
-      heading.style.fontSize = '20px';
-      doc.body.appendChild(heading);
-      const list = doc.createElement('ol');
-      for (const [index, url] of urls.entries()) {
-        const item = doc.createElement('li');
-        item.style.margin = '12px 0';
-        const link = doc.createElement('a');
-        link.href = url;
-        link.rel = 'noopener noreferrer';
-        link.textContent = `Download ${index + 1}`;
-        item.appendChild(link);
-        list.appendChild(item);
+      if (!await loadSupportedHosts()) {
+        notify('Supported hosts are still updating. Try again after refresh.');
+        return;
       }
-      doc.body.appendChild(list);
-    } catch {
-      popup.location.href = urls[0];
-    }
-  }
-
-  async function unlockWithRealDebrid(originalUrl, button) {
-    const popup = window.open('', '_blank');
-    if (!popup) {
-      window.alert('Your browser blocked the download tab. Allow popups for this site and try again.');
+    } catch (error) {
+      notify('Supported links could not be identified.\n\n' + error.message, 'Unable to refresh supported hosts.', true);
       return;
     }
-    preparePopup(popup);
-    setButtonState(button, '⏳', true);
+    if (panel) {
+      panel.local = false;
+      openPanel('select');
+      return;
+    }
+    const links = pageLinks().filter(group => readyToSend(group) && present(group, false));
+    if (!links.length) return notify('No unique Real-Debrid-supported links were found on this page.');
+    if (window.confirm('Send ' + links.length + ' unique supported links to JDownloader?')) await sendGroups(links);
+  }
+
+  function downloadFiles(response) {
+    const files = new Map();
+    for (const item of Array.isArray(response) ? response : [response]) {
+      const url = webUrl(item?.download);
+      if (!url || files.has(url.href)) continue;
+      const name = typeof item.filename === 'string' && item.filename.trim() || 'Download ' + (files.size + 1);
+      const size = Number(item.filesize);
+      files.set(url.href, { url: url.href, name, size: size > 0 && Number.isFinite(size) ? size : 0 });
+    }
+    return [...files.values()];
+  }
+
+  async function resolveFiles(group, popup, identity) {
+    if (identity !== undefined) assertCurrentOAuthOperation(identity);
+    const { response, generation } = await requestRealDebrid(RD_API_BASE + '/unrestrict/link', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      data: new URLSearchParams({ link: group.url }).toString()
+    }, popup);
+    assertCurrentOAuthOperation(generation);
+    if (identity !== undefined && identity !== generation) {
+      throw new RequestError('The account changed. Restart this batch.');
+    }
+    const files = downloadFiles(response);
+    if (!files.length) throw new RequestError('No downloadable link was returned.');
+    return { files, generation };
+  }
+
+  function downloadPage(popup, files, title, failures = []) {
+    const doc = popup.document;
+    doc.title = 'Real-Debrid downloads';
+    const heading = doc.createElement('h1');
+    heading.textContent = title;
+    heading.style.cssText = 'font-size:24px;letter-spacing:-.5px;margin:0 0 10px';
+    const status = doc.createElement('p');
+    status.setAttribute('role', 'status');
+    status.style.cssText = 'font-size:14px;line-height:1.5;margin:0 0 20px';
+    const list = doc.createElement('ol');
+    const actions = [];
+    for (const file of files) {
+      const row = doc.createElement('li');
+      row.style.cssText = 'padding:14px 6px;border-bottom:1px solid #8885;overflow-wrap:anywhere';
+      const link = doc.createElement('a');
+      link.href = file.url;
+      link.rel = 'noopener noreferrer';
+      link.referrerPolicy = 'no-referrer';
+      link.download = file.name;
+      link.textContent = file.name;
+      link.target = '_blank';
+      row.appendChild(link);
+      if (file.size) row.append(' · ' + (file.size / 1048576).toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' MiB');
+      const state = doc.createElement('small');
+      state.style.cssText = 'display:block;font-size:13px;margin-top:4px';
+      row.append(state);
+      list.appendChild(row);
+      actions.push({ file, state });
+    }
+    for (const name of failures) {
+      const item = doc.createElement('li');
+      item.textContent = name + ' — could not unlock. Retry from Page links.';
+      item.style.cssText = 'padding:12px 6px;overflow-wrap:anywhere';
+      list.appendChild(item);
+    }
+    doc.body.style.cssText = 'color-scheme:light dark;font:16px system-ui;max-width:680px;margin:32px auto;padding:24px;color:CanvasText;background:Canvas';
+    const start = doc.createElement('button');
+    start.type = 'button';
+    start.style.cssText = 'padding:11px 16px;border:0;border-radius:10px;font:600 15px system-ui;background:#1461cc;color:white;cursor:pointer';
+    start.textContent = 'Download all locally';
+    start.hidden = !files.length;
+    doc.body.replaceChildren(heading, status, start, list);
+    return { doc, actions, start, status };
+  }
+
+  function showMultipleDownloads(popup, files, { auto = false, failures = [], identity = currentOAuthGeneration() } = {}) {
+    const view = downloadPage(popup, files, files.length + ' unlocked ' + (files.length === 1 ? 'file' : 'files'), failures);
+    const { doc, actions, start, status } = view;
+    let running = false;
+    let cancelled = false;
+    const run = async () => {
+      if (running) {
+        cancelled = true;
+        return;
+      }
+      running = true;
+      cancelled = false;
+      start.textContent = 'Stop remaining requests';
+      let sent = 0;
+      for (const { file, state } of actions) {
+        if (popup.closed || cancelled || identity !== currentOAuthGeneration()) break;
+        if (state.textContent) continue;
+        // A separate frame keeps the results tab and manual links available even
+        // when the browser declines a download or a host returns a preview.
+        const frame = doc.createElement('iframe');
+        frame.hidden = true;
+        frame.referrerPolicy = 'no-referrer';
+        frame.setAttribute('sandbox', 'allow-downloads');
+        frame.title = 'Local download ' + (sent + 1);
+        frame.src = file.url;
+        doc.body.appendChild(frame);
+        state.textContent = 'Requested in browser';
+        status.textContent = 'Requesting ' + (++sent) + ' of ' + files.length + '…';
+        if (sent < files.length) await delay(650);
+      }
+      running = false;
+      start.hidden = true;
+      status.textContent = (sent === files.length ? 'Requests sent.' : 'Remaining requests stopped.') +
+        ' Check your browser’s Downloads. If a file was blocked, use its link below.';
+      return new Set(actions.slice(0, sent).map(({ file }) => file.url));
+    };
+    start.addEventListener('click', event => {
+      if (event.isTrusted !== false) void run().catch(() => {
+        status.textContent = 'Use the individual file links below to continue.';
+      });
+    });
+    if (auto && files.length) return run();
+    else status.textContent = files.length ? 'Download all files or choose an individual file.' : 'No files were unlocked.';
+  }
+
+  function localState(group) {
+    if (group.rd === 'unlocking') return group.rd;
+    const shared = recent.get(group.localKey)?.state;
+    return shared === 'sending' ? 'unlocking' : shared === 'accepted' ? 'requested' : shared || group.rd;
+  }
+
+  function eligible(group, local) {
+    return local ? !['unlocking', 'requested', 'unknown', 'unlocked'].includes(localState(group)) : readyToSend(group);
+  }
+
+  function claimKey(group, local) {
+    return local ? group.localKey : group.key;
+  }
+
+  async function reserve(batch, local, claim, allowRepeat = '') {
+    if (!canShare) return true;
+    await Promise.all(batch.map(g => g.ready));
+    const entries = batch.map(group => ({ key: claimKey(group, local) })).filter(entry => entry.key);
+    if (!entries.length) return true;
+    const previous = readRecent();
+    if (entries.some(({ key }) => previous.has(key) && previous.get(key).state !== allowRepeat)) {
+      syncRecent();
+      return false;
+    }
+    Object.assign(claim, { entries, previous, owner: operationId() });
+    writeRecent(entries, claim.owner, 'sending');
+    await delay(100);
+    const check = readRecent();
+    return entries.every(({ key }) => check.get(key)?.owner === claim.owner && check.get(key)?.state === 'sending');
+  }
+
+  function finishClaim(claim, result, groups = null) {
+    if (!claim.entries) return;
+    const entries = groups ? groups.map(g => ({ key: g.localKey })) : claim.entries;
+    if (!entries.length) return;
     try {
-      const response = await requestRealDebrid(`${RD_API_BASE}/unrestrict/link`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-        data: new URLSearchParams({ link: originalUrl }).toString()
-      }, popup);
-      const downloadUrls = extractDownloadUrls(response);
-      if (!downloadUrls.length) throw new RequestError('No downloadable link was returned.');
-      if (downloadUrls.length === 1) popup.location.href = downloadUrls[0];
-      else showMultipleDownloads(popup, downloadUrls);
-    } catch (error) {
-      try { popup.close(); } catch { /* Nothing to close. */ }
-      window.alert(`Real-Debrid could not unlock this link.\n\n${error.message}`);
-    } finally {
-      setButtonState(button, '🔗', false);
+      writeRecent(entries, claim.owner, result, claim.previous);
+    } catch {
+      notify('Could not share the latest status with other tabs.', undefined, true);
     }
   }
 
-  async function sendToJDownloader(url, button) {
-    setButtonState(button, '⏳', true);
+  function openResults(group) {
+    const popup = window.open('', '_blank');
+    if (!popup) return notify('Allow popups and try opening the results again.', undefined, true);
+    preparePopup(popup);
     try {
-      await requestJDownloader(url);
-      setButtonState(button, '✅', true);
-    } catch (error) {
-      setButtonState(button, '⚠️', true);
-      window.alert(`The link could not be sent to JDownloader.\n\n${error.message}`);
+      showMultipleDownloads(popup, group.files);
+    } catch {
+      popup.close();
+      notify('The browser blocked the file list. Try reopening it from this link.', undefined, true);
+    }
+  }
+
+  async function downloadLocally(batch, { single = null, hidden = new Set() } = {}) {
+    const matches = g => single ? currentPair(single) : present(g, hidden.has(g.url));
+    if (!batch.length || batch.some(g => !matches(g) || localState(g) === 'unlocking')) {
+      return notify('A link changed or is already being unlocked. Review the list.');
+    }
+    const first = batch[0];
+    if (single && first.files && first.identity === currentOAuthGeneration()) return openResults(first);
+    const repeat = single && !eligible(first, true);
+    if (repeat && !window.confirm('This file was already requested or delivery is uncertain. Download again?')) return;
+    if (!single && batch.some(g => !eligible(g, true))) return notify('Review the updated local selection.');
+    const popup = window.open('', '_blank');
+    if (!popup) return notify('Allow popups on this site to download the files.', undefined, true);
+    preparePopup(popup);
+    const files = new Map();
+    const failures = [];
+    const completed = [];
+    const failed = [];
+    const previousState = new Map(batch.map(group => [group, group.rd]));
+    const startedAs = currentOAuthGeneration();
+    const claim = {};
+    let identity;
+    let requested = new Set();
+    let error;
+    for (const g of batch) {
+      g.rd = 'unlocking';
+      updateGroup(g, false);
+    }
+    refreshPanel();
+    try {
+      if (canShare && !await reserve(batch, true, claim, repeat ? recent.get(first.localKey)?.state : '')) {
+        throw new RequestError('Already requested in a different tab.');
+      }
+      assertCurrentOAuthOperation(startedAs);
+      for (const [i, group] of batch.entries()) {
+        if (popup.closed || !matches(group)) throw new RequestError('Download cancelled or link changed.');
+        if (batch.length > 1) preparePopup(popup, 'Unlocking file ' + (i + 1) + ' of ' + batch.length + '…');
+        try {
+          const resolved = await resolveFiles(group, popup, identity);
+          identity = resolved.generation;
+          if (!matches(group) || popup.closed) throw new RequestError('Download cancelled or link changed.');
+          group.files = resolved.files;
+          group.identity = identity;
+          completed.push(group);
+          for (const file of resolved.files) files.set(file.url, file);
+        } catch (reason) {
+          if (single || popup.closed || /cancelled|account changed/i.test(reason.message) ||
+              reason.status === 429 || !readOAuthSession().accessToken) throw reason;
+          failures.push(describeLink(group));
+          failed.push(group);
+        }
+      }
+      if (identity !== undefined) assertCurrentOAuthOperation(identity);
+      if (popup.closed || completed.some(group => !matches(group))) throw new RequestError('Download cancelled or link changed.');
+      if (single && files.size === 1) {
+        popup.location.href = [...files.keys()][0];
+        first.files = null;
+        requested.add(first);
+      } else {
+        const sent = await showMultipleDownloads(popup, [...files.values()], { auto: !single, failures, identity });
+        if (sent) requested = new Set(completed.filter(g => g.files?.every(file => sent.has(file.url))));
+      }
+      if (failures.length) notify(failures.length + ' could not be unlocked. Retry them from History.', undefined, true);
+    } catch (reason) {
+      error = reason;
+      try { popup.close(); } catch { /* Nothing to close. */ }
+      notify('Real-Debrid could not unlock this link.\n\n' + reason.message,
+        completed.length ? 'Batch interrupted. Open Files for the links already unlocked.' :
+          /cancelled|another|different tab/i.test(reason.message) ? 'Download cancelled or already requested.' :
+            'Real-Debrid could not unlock this link. Check the connection or retry.', true);
     } finally {
-      window.setTimeout(() => setButtonState(button, '📥', false), 1800);
+      const done = new Set(completed);
+      const rejected = new Set(failed);
+      for (const group of batch) {
+        group.rd = done.has(group) ? 'unlocked' : rejected.has(group) || error ? 'failed' : previousState.get(group);
+        record(group, 'RD', group.rd);
+      }
+      finishClaim(claim, 'accepted', [...requested]);
+      finishClaim(claim, 'release', batch.filter(g => !requested.has(g)));
+      for (const group of batch) {
+        updateGroup(group, false);
+        releaseGroup(group);
+      }
+      refreshPanel();
     }
   }
 
@@ -899,144 +1270,871 @@
       && typeof node.after === 'function';
   }
 
+  const pairSelector = '[data-rd-jd-owner="' + instance + '"]';
+  const rdLabels = {
+    requested: ['✓ Requested', 'Local download requested. Download again'],
+    unknown: ['Check downloads', 'Check local downloads before trying again'],
+    unlocking: ['Unlocking…', 'Unlocking with Real-Debrid'],
+    unlocked: ['✓ Unlocked', 'Download again with Real-Debrid'],
+    failed: ['Retry RD', 'Retry Real-Debrid unlock'],
+    files: ['Files', 'Reopen unlocked files']
+  };
+  const jdLabels = {
+    sending: ['Sending…', 'Sending to JDownloader'],
+    accepted: ['✓ Accepted', 'Accepted by JDownloader. Send again'],
+    failed: ['Retry JD', 'Retry rejected JDownloader request'],
+    unknown: ['Check JD', 'Delivery unknown. Check JDownloader before resending']
+  };
+
+  const glyphs = {
+    RD: 'M12 3v12m-5-5 5 5 5-5M4 16v2a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-2',
+    JD: 'M4 4h16v12H4zM8 20h8m-4-4v4M12 7v6m-3-3 3 3 3-3',
+    audio: 'M9 17V5l11-2v12M9 17a3 3 0 1 1-3-3h3m11 1a3 3 0 1 1-3-3h3M9 9l11-2',
+    file: 'M5 3h10l4 4v14H5zM14 3v6h5M8 13h8m-8 4h6',
+    archive: 'M6 3h9l4 4v14H5V3h1m5 0v3m0 3v2m0 3v3h2v-3h-2',
+    failed: 'M3 10a9 9 0 1 1 2 8M3 4v6h6',
+    unknown: 'M12 8v5m0 4v.1M12 2 1 21h22Z',
+    busy: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2'
+  };
+
+  function icon(name, size) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    const path = document.createElementNS(ns, 'path');
+    for (const [key, value] of Object.entries({
+      width: size, height: size, viewBox: '0 0 24 24', 'aria-hidden': 'true', fill: 'none',
+      stroke: 'currentColor', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round'
+    })) svg.setAttribute(key, value);
+    path.setAttribute('d', glyphs[name]);
+    svg.append(path);
+    return svg;
+  }
+
+  function labelButton(button, action, group, compact) {
+    const rd = action === 'RD';
+    const state = rd ? (group.files && group.rd !== 'unlocking' ? 'files' : localState(group)) : jdState(group);
+    const [text, label] = (rd ? rdLabels : jdLabels)[state] ||
+      [compact ? action : rd ? 'Download' : 'Send to JD', rd ? 'Download locally with Real-Debrid' : 'Send to JDownloader'];
+    if (button.textContent === text && button.dataset.status === state) return;
+    button.textContent = text;
+    if (panel && !compact && !text.startsWith('✓')) {
+      const glyph = state === 'sending' || state === 'unlocking' ? 'busy' : glyphs[state] ? state : action;
+      button.prepend(icon(glyph, 15));
+    }
+    button.dataset.status = state;
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.disabled = state === 'sending' || state === 'unlocking';
+    button.setAttribute('aria-busy', String(button.disabled));
+  }
+
+  function renderPair(pair) {
+    pair.container.hidden = display === 'hidden';
+    labelButton(pair.rd, 'RD', pair.group, display === 'compact');
+    labelButton(pair.jd, 'JD', pair.group, display === 'compact');
+  }
+
+  function updateGroup(group, refresh = true) {
+    group.pairs.forEach(renderPair);
+    if (refresh) refreshPanel();
+  }
+
+  function handleClick(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.isTrusted === false) return;
+    const button = event.currentTarget;
+    const pair = controlsByButton.get(button);
+    if (!pair || button.disabled) return;
+    if (!currentPair(pair) || button.parentNode !== pair.container) {
+      processLink(pair.link);
+      notify('This link changed. Check its destination and click again.');
+      return;
+    }
+    if (button === pair.rd) void downloadLocally([pair.group], { single: pair });
+    else void sendGroups([pair.group], { single: pair });
+  }
+
+  function actionButton(pair) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.addEventListener('click', handleClick);
+    controlsByButton.set(button, pair);
+    return button;
+  }
+
   function processLink(link) {
     if (!isAnchorNode(link)) return;
-    const currentUrl = link.href;
+    const url = currentTarget(link);
     const existing = injectedControls.get(link);
-    const supported = link.isConnected && link.hasAttribute('href') && isSupportedUrl(currentUrl);
-    if (existing?.url === currentUrl && supported) {
-      // Keep the same buttons (including in-flight state) when an anchor moves.
+    if (existing && existing.url === url && existing.container.children[0] === existing.rd &&
+        existing.container.children[1] === existing.jd) {
       if (link.nextSibling !== existing.container) link.after(existing.container);
       return;
     }
     if (existing) {
+      owners.delete(existing.container);
       existing.container.remove();
       injectedControls.delete(link);
+      existing.group.pairs.delete(existing);
+      releaseGroup(existing.group);
     }
-    if (!supported) return;
+    if (!url) return;
     const container = document.createElement('span');
     container.dataset.rdJdControls = 'true';
-    container.style.cssText = 'display:inline-flex;align-items:center;gap:4px;margin-left:6px;vertical-align:middle';
-    const rdButton = createButton('🔗', 'Unlock with Real-Debrid');
-    const jdButton = createButton('📥', 'Send to JDownloader');
-    rdButton.addEventListener('click', event => {
-      event.preventDefault();
-      event.stopPropagation();
-      void unlockWithRealDebrid(link.href, rdButton);
-    });
-    jdButton.addEventListener('click', event => {
-      event.preventDefault();
-      event.stopPropagation();
-      void sendToJDownloader(link.href, jdButton);
-    });
-    container.append(rdButton, jdButton);
+    container.dataset.rdJdOwner = instance;
+    const group = groupFor(url);
+    const pair = { container, link, url, group };
+    pair.rd = actionButton(pair);
+    pair.jd = actionButton(pair);
+    group.pairs.add(pair);
+    injectedControls.set(link, pair);
+    owners.set(container, pair);
+    renderPair(pair);
+    container.append(pair.rd, pair.jd);
     link.after(container);
-    injectedControls.set(link, { url: currentUrl, container });
   }
 
-  function processRoot(root) {
-    if (!isElementNode(root)) return;
-    if (root.matches('a[href]')) processLink(root);
-    root.querySelectorAll('a[href]').forEach(processLink);
+  function processRoot(root, links) {
+    if (root.matches('a[href]')) links.add(root);
+    for (const node of root.querySelectorAll('a[href], ' + pairSelector)) {
+      if (node.matches('a[href]')) links.add(node);
+      else if (!owners.has(node)) node.remove();
+    }
   }
 
   function flushPendingRoots() {
     processTimer = null;
-    const removedLinks = [...pendingRemovedLinks];
+    const links = new Set(pendingRemovedLinks);
     pendingRemovedLinks.clear();
-    // A removal may be a move or a temporary detach; use the final DOM state.
-    removedLinks.forEach(processLink);
-    const roots = [...pendingRoots].filter(root => root.isConnected);
+    for (const root of pendingRoots) {
+      if (!root.isConnected) continue;
+      let parent = root.parentNode;
+      while (parent && !pendingRoots.has(parent)) parent = parent.parentNode;
+      if (!parent) processRoot(root, links);
+    }
     pendingRoots.clear();
-    roots
-      .filter(root => !roots.some(candidate => candidate !== root && candidate.contains(root)))
-      .forEach(processRoot);
+    links.forEach(processLink);
+    if (links.size || lastPage !== location.href) refreshPanel();
   }
 
-  function scheduleRoot(root) {
-    if (!isElementNode(root) || root.matches('[data-rd-jd-controls]')) return;
-    pendingRoots.add(root);
+  function scheduleFlush() {
     if (processTimer === null) processTimer = window.setTimeout(flushPendingRoots, 150);
   }
 
+  function scheduleRoot(root) {
+    if (!isElementNode(root)) return;
+    if (root.matches('[data-rd-jd-controls]')) {
+      if (root.dataset.rdJdOwner === instance && !owners.has(root)) root.remove();
+      return;
+    }
+    pendingRoots.add(root);
+    scheduleFlush();
+  }
+
   function scheduleRemovedRoot(root) {
-    if (!isElementNode(root) || root.matches('[data-rd-jd-controls]')) return;
+    if (!isElementNode(root)) return;
+    if (root.matches('[data-rd-jd-controls]')) {
+      const pair = owners.get(root);
+      if (pair && !root.isConnected && pair.link.isConnected) {
+        // Repair isolated removals, but stop if the site repeatedly rejects the toolbar.
+        if (pair.repaired && Date.now() - pair.repaired < 2000) return;
+        pair.repaired = Date.now();
+        pendingRemovedLinks.add(pair.link);
+        scheduleFlush();
+      }
+      return;
+    }
     const collect = link => {
       if (injectedControls.has(link)) pendingRemovedLinks.add(link);
     };
-    // Snapshot anchors now: detached subtrees can change before the batch runs.
-    // Include anchors whose href was removed in the same mutation burst.
     collect(root);
     root.querySelectorAll('a').forEach(collect);
-    if (pendingRemovedLinks.size && processTimer === null) {
-      processTimer = window.setTimeout(flushPendingRoots, 150);
-    }
+    if (pendingRemovedLinks.size) scheduleFlush();
   }
 
   function startObserver() {
     const observer = new MutationObserver(mutations => {
+      let changed = false;
       for (const mutation of mutations) {
         if (mutation.type === 'attributes') {
           processLink(mutation.target);
+          changed = true;
           continue;
         }
+        if (owners.has(mutation.target)) continue;
         mutation.addedNodes.forEach(scheduleRoot);
         mutation.removedNodes.forEach(scheduleRemovedRoot);
       }
+      if (changed) refreshPanel();
     });
     observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['href']
+      childList: true, subtree: true, attributes: true, attributeFilter: ['href']
     });
   }
 
   function rescanAllLinks() {
     document.querySelectorAll('a[href]').forEach(processLink);
+    refreshPanel();
+  }
+
+
+  function installStyles() {
+    const style = document.createElement('style');
+    style.textContent = `
+      ${pairSelector} {
+        all:initial;display:inline-flex;vertical-align:middle;gap:0;margin-inline:6px 2px;
+        border-radius:9px;isolation:isolate;color-scheme:light dark
+      }
+      ${pairSelector}[hidden]{display:none!important}
+      ${pairSelector} > button {
+        all:initial;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;
+        background:light-dark(#fff,#22262e);border:1px solid light-dark(#cfd6e0,#525967);
+        gap:5px;min-height:29px;padding:4px 9px;font:600 12px/1.2 system-ui,sans-serif;
+        color:light-dark(#1556aa,#a5ccff);border-radius:8px 0 0 8px;cursor:pointer;white-space:nowrap
+      }
+      ${pairSelector} > button > svg{display:block;flex:none;position:static;width:15px;height:15px;pointer-events:none}
+      ${pairSelector} > button:first-child{background:light-dark(#eff5ff,#263952)}
+      ${pairSelector} > button+button{border-radius:0 8px 8px 0;margin-left:-1px;color:light-dark(#006654,#80e2c8)}
+      ${pairSelector} > button:is([data-status=accepted],[data-status=unlocked],[data-status=files]){
+        color:light-dark(#006048,#88edcf);background:light-dark(#e7faf3,#123b34)}
+      ${pairSelector} > button:is([data-status=failed],[data-status=unknown]){
+        color:light-dark(#943c0a,#ffd094);background:light-dark(#fff4e6,#512f16)}
+      ${pairSelector} > button:hover{border-color:currentColor;z-index:1}
+      ${pairSelector} > button:focus-visible{outline:3px solid #498fed;outline-offset:2px;z-index:2}
+      ${pairSelector} > button:disabled{cursor:wait;opacity:.78}
+      @media(pointer:coarse){${pairSelector} > button{min-height:44px;min-width:44px}}
+    `;
+    document.head.append(style);
+  }
+
+  const panelCSS = `
+    :host{all:initial;color-scheme:light dark;
+      --surface:light-dark(#fff,#1c1e22);--soft:light-dark(#f5f6f8,#272a30);
+      --ink:light-dark(#17212e,#f0f3f7);--dim:light-dark(#586375,#b6c0cf);
+      --edge:light-dark(#dee4eb,#393e46);--blue:light-dark(#1755af,#a3cbff);
+      --green:light-dark(#006456,#75dcca);--warn:light-dark(#964300,#ffc17f);
+      --shadow:0 10px 42px #091b3630}
+    *{box-sizing:border-box}
+    [hidden]{display:none!important}
+    dialog,.dock,.notice{font:14px/1.4 system-ui,sans-serif;color:var(--ink);background:var(--surface);
+      border:1px solid var(--edge);border-radius:18px;box-shadow:var(--shadow)}
+    dialog{padding:0;width:min(620px,96vw);max-height:88dvh;max-width:none;margin:auto;overflow:hidden}
+    dialog[open]{display:flex;flex-direction:column}
+    dialog::backdrop{background:#07132166;backdrop-filter:blur(3px)}
+    button,select{cursor:pointer;font:550 13px/1.2 system-ui,sans-serif;border:1px solid var(--edge);border-radius:9px;
+      background:var(--surface);color:var(--ink);padding:8px 11px;min-height:34px}
+    button:disabled{opacity:.54;cursor:default}
+    button:hover:enabled{color:var(--blue);border-color:currentColor}
+    :focus-visible{outline:3px solid #498fed;outline-offset:2px}
+    .dock,.notice{position:fixed;z-index:2147483646;right:16px;bottom:18px}
+    .dock{padding:10px 16px;background:var(--ink);color:var(--surface);font-weight:600;border:0;border-radius:22px}
+    .dock:hover:enabled,.primary:hover:enabled{background:var(--green);color:var(--surface)}
+    .notice{max-width:min(420px,90vw);bottom:76px;padding:14px 18px}
+    header,footer,.bar,.row,.actions,nav,label{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+    header,footer,.bar,.row{justify-content:space-between;padding:14px 18px}
+    header{padding-bottom:12px}
+    h2,h3,p{margin:0}
+    h2{font-size:19px;font-weight:660;letter-spacing:-.5px}
+    .brand{display:flex;gap:12px;align-items:center}
+    .mark{display:grid;place-items:center;background:var(--ink);color:var(--surface);border-radius:12px;width:40px;height:40px}
+    .sub,.state,small{color:var(--dim);font-size:12px;line-height:1.6}
+    .ok{color:var(--green)}.warn{color:var(--warn)}
+    .state{font-weight:560}
+    nav{padding:3px;gap:2px;background:var(--soft);border-radius:11px;margin:0 18px 14px}
+    nav button{background:none;border:0;flex:1;color:var(--dim);padding:7px 8px}
+    nav button[aria-pressed=true]{box-shadow:0 1px 4px #0002;background:var(--surface);color:var(--ink)}
+    .row,footer,.bar{border-top:1px solid var(--edge)}
+    section{overflow:auto;overscroll-behavior:contain}
+    footer,.bar{background:var(--soft)}
+    footer small{flex:1 1 170px}
+    .row .meta{flex:1 1 135px;overflow-wrap:anywhere;min-width:0}
+    .title{font-weight:600;letter-spacing:-.15px;display:block;unicode-bidi:plaintext}
+    .actions{gap:0;margin-left:auto}
+    .actions button{display:inline-flex;align-items:center;gap:6px}
+    .file{display:grid;place-items:center;width:36px;height:36px;background:light-dark(#eaf1fd,#263952);
+      border-radius:10px;color:var(--blue)}
+    .file.archive{background:light-dark(#fff1db,#462d16);color:var(--warn)}
+    .actions button:first-child{color:var(--blue);background:light-dark(#eff5ff,#263952);border-radius:9px 0 0 9px}
+    .actions button+button{color:var(--green);border-radius:0 9px 9px 0;margin-left:-1px}
+    .actions button:focus-visible{z-index:1}
+    .actions button:is([data-status=failed],[data-status=unknown]){color:var(--warn)}
+    .primary{background:var(--ink);color:var(--surface);padding:10px 15px;border:0}
+    input{margin:0;accent-color:var(--green);width:17px;height:17px}
+    label{cursor:pointer;font-size:13px}
+    .bar{font-size:12px;padding-block:10px}
+    .bundles{padding:12px 18px;display:grid;gap:8px;border-top:1px solid var(--edge)}
+    .bundle{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;
+      padding:12px;gap:10px;background:var(--soft);border-radius:12px}
+    .bundle.picked{background:light-dark(#e7faf3,#123b34);box-shadow:inset 0 0 0 1px var(--green)}
+    .bundle .meta{flex:1 1 180px;overflow-wrap:anywhere}
+    .bundle-actions{display:flex;gap:7px;flex-wrap:wrap;margin-left:auto}
+    .bundle button{padding:8px 11px;width:auto}
+    .destination{justify-content:space-between;padding:0 18px 12px;color:var(--dim)}
+    .destination select{font-weight:600;color:var(--blue)}
+    .blank{padding:28px 18px;color:var(--dim);text-align:center}
+    .inline{margin:0;padding:12px 18px;background:var(--soft);font-size:13px}
+    @media(max-width:470px){nav{margin-inline:10px}nav button{font-size:12px;padding-inline:4px;flex:auto}.file{display:none}
+      .row,footer,header,.bar{padding:12px}.primary{width:100%}}
+    @media(pointer:coarse){button,label,select{min-height:44px;min-width:44px}}
+  `;
+
+  function element(tag, className = '', text = '') {
+    const node = document.createElement(tag);
+    node.className = className;
+    node.textContent = text;
+    return node;
+  }
+
+  function command(text, callback, className = '') {
+    const button = element('button', className, text);
+    button.type = 'button';
+    button.addEventListener('click', event => {
+      event.stopPropagation();
+      if (event.isTrusted !== false) callback();
+    });
+    return button;
+  }
+
+  function notify(detail, summary = detail, error = false) {
+    if (!panel) return window.alert(detail);
+    const node = panel.dialog.open ? panel.inline : panel.notice;
+    node.textContent = summary;
+    node.hidden = false;
+    node.setAttribute('role', error ? 'alert' : 'status');
+    node.classList.toggle('warn', error);
+    window.clearTimeout(node.timer);
+    node.timer = window.setTimeout(() => { node.hidden = true; }, error ? 9000 : 4500);
+  }
+
+  function describeLink(group) {
+    const anchor = [...group.pairs].find(currentPair)?.link;
+    const url = new URL(group.url);
+    let name = anchor?.textContent?.trim().replace(/\s+/g, ' ');
+    if (!name || /^https?:/i.test(name)) {
+      name = url.pathname.split('/').filter(Boolean).pop() || url.hostname;
+      try { name = decodeURIComponent(name); } catch { /* Display original path component. */ }
+    }
+    return name.replace(/\.html?$/i, '').slice(0, 160);
+  }
+
+  function metadata(title, detail) {
+    const wrap = element('div', 'meta');
+    wrap.append(element('span', 'title', title), element('span', 'sub', detail));
+    return wrap;
+  }
+
+  function setMode(mode) {
+    display = mode;
+    for (const group of groups.values()) group.pairs.forEach(renderPair);
+    refreshPanel();
+  }
+
+  function checkBox(label, checked, change) {
+    const box = element('input');
+    box.type = 'checkbox';
+    box.checked = checked;
+    box.setAttribute('aria-label', label);
+    box.addEventListener('change', () => change(box.checked));
+    return box;
+  }
+
+  function preferences(body) {
+    const site = element('label', 'row');
+    const select = element('select');
+    for (const [value, label] of [['full', 'Full labels'], ['compact', 'Compact RD / JD'], ['hidden', 'Hide on page']]) {
+      const option = element('option', '', label);
+      option.value = value;
+      select.append(option);
+    }
+    select.value = display;
+    select.addEventListener('change', () => {
+      GM_setValue(siteKey, select.value);
+      setMode(select.value);
+    });
+    site.append(metadata('Buttons on this site', pageHostname), select);
+    body.append(site);
+    const row = (name, info, action) => {
+      const line = element('div', 'row');
+      line.append(metadata(name, info));
+      if (action) line.append(action);
+      body.append(line);
+    };
+    row('Real-Debrid', describeOAuthStatus(), command('Connect', connectFromMenu));
+    row('JDownloader', panel.jdReport || 'Not tested this visit', command('Test connection', async () => {
+      if (panel.testing) return;
+      panel.testing = true;
+      panel.jdReport = 'Checking…';
+      refreshPanel();
+      try {
+        await checkEndpoint();
+        panel.jdReport = 'Interface reachable · ' + new Date().toLocaleTimeString();
+      } catch {
+        panel.jdReport = 'Check failed. Verify the server and loader settings.';
+      } finally {
+        panel.testing = false;
+        refreshPanel();
+      }
+    }));
+    row('Supported hosts', describeHostCache(), command('Refresh', refreshHosts));
+    row('Shared core ' + CORE_VERSION,
+      (typeof GM_addValueChangeListener === 'function' ? 'Live host sync on' : 'Live sync unavailable. Update your loader.') +
+      (canShare ? ' · Temporary duplicate checks on' : ' · Duplicate checks in this tab only'));
+    row('Keyboard shortcuts', 'Option/Alt + Shift + J opens page links. Option/Alt + Shift + S opens selection. Esc closes.');
+  }
+
+  function historyView(body) {
+    if (!activity.size) body.append(element('p', 'blank', 'No activity on this page yet.'));
+    for (const { group, action, result, time } of [...activity.values()].reverse()) {
+      const row = element('div', 'row');
+      const label = action === 'JD' ? 'JDownloader' : 'Real-Debrid';
+      const name = describeLink(group);
+      row.append(metadata(name, new Date(time).toLocaleTimeString() + ' · ' + label + ' · ' +
+        (result === 'unknown' ? 'delivery unknown' : result)));
+      if (present(group)) {
+        if (action === 'JD' && result === 'failed' && readyToSend(group)) {
+          row.append(command('Retry', () => sendGroups([group], { retry: true, hidden: new Set([group.url]) })));
+        }
+        if (action === 'RD' && (group.files || result === 'failed')) {
+          row.append(command(group.files ? 'Files' : 'Retry', () => runFromPanel(group, 'RD')));
+        }
+      }
+      body.append(row);
+    }
+  }
+
+  function runFromPanel(group, action) {
+    const pair = [...group.pairs].find(currentPair);
+    if (!pair) return notify('This link changed. Review the page links again.');
+    if (action === 'JD') void sendGroups([group], { single: pair });
+    else void downloadLocally([group], { single: pair });
+  }
+
+  // A URL ending in ".rar.html" and an ordinary ".rar" can describe the same part.
+  // Only the display/grouping key is decoded. Keep the submitted URL byte-for-byte.
+  function archivePart(group) {
+    const path = new URL(group.url).pathname;
+    let tail = path.split('/').filter(Boolean).pop() || '';
+    try { tail = decodeURIComponent(tail); } catch { /* Use the encoded name. */ }
+    for (const candidate of [tail, describeLink(group)]) {
+      const filename = candidate.replace(/\.html?$/i, '').trim();
+      const part = /^(.+?)[._ -]+part[._ -]?(\d{1,6})\.(rar|zip|7z)$/i.exec(filename);
+      const volume = /^(.+?)\.(zip|7z|rar)\.(\d{3,6})$/i.exec(filename);
+      if (!part && !volume) continue;
+      const stem = (part || volume)[1];
+      const number = Number(part ? part[2] : volume[3]);
+      if (!number) continue;
+      const suffix = part ? 'part.' + part[3] : volume[2] + '.volume';
+      return { stem, key: (stem + '.' + suffix).toLowerCase(), number };
+    }
+    return null;
+  }
+
+  function organizeLinks(links, local = panel?.local) {
+    const hosts = new Map();
+    const mirrors = new Map();
+    for (const group of links) {
+      const hostname = new URL(group.url).hostname;
+      const host = supportedHost(hostname) || hostname;
+      if (!hosts.has(host)) hosts.set(host, new Map());
+      const bundles = hosts.get(host);
+      const part = archivePart(group);
+      const key = part?.key || '';
+      if (!bundles.has(key)) bundles.set(key, { host, name: part?.stem, key, items: [] });
+      const bundle = bundles.get(key);
+      bundle.items.push({ group, part: part?.number });
+      if (part) {
+        if (!mirrors.has(key)) mirrors.set(key, { highest: 0, bundles: new Set() });
+        const mirror = mirrors.get(key);
+        mirror.highest = Math.max(mirror.highest, part.number);
+        mirror.bundles.add(bundle);
+      }
+    }
+    const bundles = Array.from(hosts.values()).flatMap(byName => [...byName.values()]);
+    for (const bundle of bundles) {
+      const { items, key } = bundle;
+      if (key) {
+        items.sort((a, b) => a.part - b.part);
+        const { highest, bundles: copies } = mirrors.get(key);
+        const numbers = new Set(items.map(item => item.part));
+        bundle.mirrored = copies.size > 1;
+        bundle.ambiguous = numbers.size !== items.length;
+        const missing = [];
+        for (let i = 1; i <= highest && missing.length < 5; i++) {
+          if (!numbers.has(i)) missing.push(i);
+        }
+        bundle.warning = [
+          missing.length ? 'Missing ' + missing.join(', ') + (highest - numbers.size > missing.length ? '…' : '') : '',
+          bundle.ambiguous ? 'Repeated part numbers' : ''
+        ].filter(Boolean).join(' · ');
+      }
+      bundle.links = items.map(item => item.group);
+      bundle.available = bundle.links.filter(g => eligible(g, local) && present(g, false));
+    }
+    return bundles;
+  }
+
+  function defaultSelection() {
+    const links = organizeLinks(pageLinks())
+      .filter(b => !b.mirrored && !b.warning)
+      .flatMap(b => b.available);
+    return new Set(links.map(group => group.url));
+  }
+
+  function renderBundles(body, bundles, selecting, selected) {
+    const grouped = bundles.filter(b => b.key || (bundles.length > 1 && b.items.length > 1));
+    if (!grouped.length) return;
+    const overview = element('div', 'bundles');
+    for (const bundle of grouped) {
+      const { host, name, items, available, warning } = bundle;
+      const local = panel.local;
+      const line = element('div', 'bundle');
+      const total = items.length;
+      const label = total + (name ? total === 1 ? ' part' : ' parts' : total === 1 ? ' link' : ' links');
+      const info = metadata(host + ' · ' + label, name || 'Other links');
+      if (warning) info.append(element('div', 'warn state', warning));
+      const picked = selecting ? bundle.links.filter(group => selected.has(group)).length : 0;
+      if (picked) {
+        line.classList.add('picked');
+        info.append(element('div', 'ok state', '✓ ' + picked + ' selected'));
+      }
+      const actions = element('div', 'bundle-actions');
+      const choose = command('Select only', () => {
+        panel.chosen = new Set(available.map(g => g.url));
+        panel.hidden.clear();
+        panel.view = 'select';
+        refreshPanel();
+      });
+      choose.disabled = !available.length;
+      choose.setAttribute('aria-label', 'Select only ' + host + (name ? ' ' + name : ''));
+      actions.append(choose);
+      if (!warning) {
+        const verb = local ? 'Download ' : 'Send ';
+        const send = command(available.length ? verb + available.length : 'Skipped', () => {
+          if (!window.confirm(verb + available.length + ' visible, available links from ' + host +
+            (name ? ' for ' + name : '') + (local ? ' locally via Real-Debrid?' : ' to JDownloader?'))) return;
+          if (local) void downloadLocally(available);
+          else void sendGroups(available);
+        }, 'primary');
+        send.disabled = !available.length;
+        send.setAttribute('aria-label', verb + available.length + ' from ' + host + (name ? ' for ' + name : ''));
+        actions.append(send);
+      }
+      line.append(info, actions);
+      overview.append(line);
+    }
+    body.append(overview);
+    if (selecting && grouped.some(b => b.mirrored)) panel.hint.textContent = 'Choose one mirror to avoid downloading the same parts twice.';
+  }
+
+  function linksView(body, input) {
+    const bundles = organizeLinks(input);
+    const links = bundles.flatMap(b => b.links);
+    const parts = new Map(bundles.flatMap(b => b.items.map(item => [item.group, item.part])));
+    const selecting = panel.view === 'select';
+    const available = bundles.flatMap(b => b.available);
+    const selected = new Set(links.filter(group => eligible(group, panel.local) && panel.chosen.has(group.url) &&
+      (present(group, false) || panel.hidden.has(group.url))));
+    if (selecting) {
+      const bar = element('div', 'bar');
+      const label = element('label');
+      const count = available.filter(g => panel.chosen.has(g.url)).length;
+      const box = checkBox('Select visible links', count > 0 && count === available.length, value => {
+        for (const group of available) {
+          if (value) panel.chosen.add(group.url);
+          else panel.chosen.delete(group.url);
+        }
+        refreshPanel();
+      });
+      box.indeterminate = count > 0 && count < available.length;
+      box.disabled = !available.length;
+      label.append(box, 'Select visible links');
+      bar.append(label, element('span', 'sub', selected.size + ' selected'));
+      body.append(bar);
+      panel.submit.hidden = false;
+      panel.submit.disabled = !selected.size;
+      panel.submit.textContent = panel.local
+        ? selected.size ? 'Download ' + selected.size + ' locally' : 'Download selected'
+        : selected.size ? 'Send ' + selected.size + ' to JDownloader' : 'Send selected';
+      panel.batch = [...selected];
+      panel.hint.textContent = panel.local ? 'Files open in one Real-Debrid results tab.' : 'Accepted and uncertain sends are skipped.';
+    }
+    renderBundles(body, bundles, selecting, selected);
+    if (!links.length) body.append(element('p', 'blank', 'No supported links on this page.'));
+    for (const group of links) {
+      const row = element('div', 'row');
+      const title = describeLink(group);
+      const hidden = !present(group, false);
+      const detail = [new URL(group.url).hostname];
+      if (parts.get(group)) detail.push('Part ' + parts.get(group));
+      if (group.pairs.size > 1) detail.push(group.pairs.size + ' copies');
+      if (hidden) detail.push('Hidden on page');
+      const meta = metadata(title, detail.join(' · '));
+      const jd = jdState(group);
+      const rd = localState(group);
+      const state = [rd ? 'Local · ' + rd : '', jd ? 'JD ' + (jd === 'unknown' ? 'delivery unknown' : jd) : ''].filter(Boolean).join(' · ');
+      if (state && selecting) meta.append(element('div', 'state ' + (/failed|unknown/.test(state) ? 'warn' : 'ok'), state));
+      if (selecting) {
+        const label = element('label');
+        const box = checkBox('Select ' + title, selected.has(group), value => {
+          if (value) {
+            panel.chosen.add(group.url);
+            if (hidden) panel.hidden.add(group.url);
+          } else {
+            panel.chosen.delete(group.url);
+            panel.hidden.delete(group.url);
+          }
+          refreshPanel();
+        });
+        box.disabled = !eligible(group, panel.local);
+        label.append(box);
+        row.append(label, meta);
+      } else {
+        const actions = element('div', 'actions');
+        for (const action of ['RD', 'JD']) {
+          const button = command('', () => runFromPanel(group, action));
+          labelButton(button, action, group, display === 'compact');
+          button.setAttribute('aria-label', button.title + ' · ' + title);
+          actions.append(button);
+        }
+        const type = /\.(?:wav|mp3|flac|aiff|m4a|ogg)$/i.test(title) ? 'audio' :
+          /\.(?:rar|zip|7z|tar|gz)$/i.test(title) ? 'archive' : 'file';
+        const tile = element('span', 'file ' + type);
+        tile.append(icon(type, 20));
+        row.append(tile, meta, actions);
+      }
+      body.append(row);
+    }
+  }
+
+  function refreshPanel() {
+    if (!panel) return;
+    if (lastPage !== location.href) {
+      lastPage = location.href;
+      activity.clear();
+      panel.chosen.clear();
+      panel.hidden.clear();
+      for (const group of groups.values()) {
+        group.files = null;
+        if (group.rd !== 'unlocking') group.rd = '';
+        group.jd = '';
+        releaseGroup(group);
+        group.pairs.forEach(renderPair);
+      }
+    }
+    const { dialog, body, dock, view, root } = panel;
+    let count = 0;
+    let copies = 0;
+    for (const group of groups.values()) {
+      if (group.pairs.size) count++;
+      copies += group.pairs.size;
+    }
+    dock.hidden = !count || display === 'hidden' || dialog.open;
+    const caption = count + (count === 1 ? ' link' : ' links');
+    if (dock.textContent !== caption) dock.textContent = caption;
+    if (!dialog.open) return;
+    panel.summary.textContent = caption + (copies > count ? ' · ' + (copies - count) + ' repeated' : '');
+    panel.tabs.forEach((button, key) => button.setAttribute('aria-pressed', String(view === key)));
+    const controls = () => [...body.querySelectorAll('button,input,select')];
+    const active = body.contains(root.activeElement) ? controls().indexOf(root.activeElement) : -1;
+    const scroll = body.scrollTop;
+    body.replaceChildren();
+    panel.submit.hidden = true;
+    panel.destination.hidden = !['select','quick'].includes(view);
+    panel.target.value = panel.local ? 'local' : 'jd';
+    panel.hint.textContent = panel.local ? 'Download uses Real-Debrid and your browser.' : 'Accepted means JDownloader received the request.';
+    if (view === 'settings') {
+      panel.hint.textContent = 'Settings apply to this browser profile.';
+      preferences(body);
+    } else if (view === 'history') {
+      panel.hint.textContent = 'Latest actions on this page. Cleared on navigation.';
+      historyView(body);
+    } else linksView(body, pageLinks());
+    if (active >= 0) controls()[active]?.focus({ preventScroll: true });
+    body.scrollTop = scroll;
+  }
+
+  function openPanel(view = 'quick') {
+    if (!panel) return;
+    panel.view = view;
+    if (view === 'select') {
+      panel.chosen = defaultSelection();
+      panel.hidden.clear();
+    }
+    panel.notice.hidden = true;
+    panel.inline.hidden = true;
+    if (!panel.dialog.open) {
+      panel.returnTo = panel.root.activeElement || document.activeElement;
+      panel.dialog.showModal();
+    }
+    panel.body.scrollTop = 0;
+    refreshPanel();
+    panel.tabs.get(view).focus();
+  }
+
+  function installPanel() {
+    installStyles();
+    const host = document.createElement('div');
+    const root = host.attachShadow({ mode: 'closed' });
+    const style = element('style', '', panelCSS);
+    const dock = command('', () => openPanel(), 'dock');
+    dock.hidden = true;
+    dock.title = 'Review page links';
+    const dialog = element('dialog');
+    dialog.setAttribute('aria-label', 'Page links');
+    const header = element('header');
+    const brand = element('div', 'brand');
+    const logo = element('span', 'mark');
+    logo.append(icon('RD', 23));
+    logo.setAttribute('aria-hidden', 'true');
+    const title = element('div');
+    const summary = element('p', 'sub');
+    title.append(element('h2', '', 'Page links'), summary);
+    brand.append(logo, title);
+    const close = command('Close', () => dialog.close());
+    header.append(brand, close);
+    const nav = element('nav');
+    const tabs = new Map();
+    for (const [key, label] of [['quick', 'Quick actions'], ['select', 'Select links'], ['history', 'History'], ['settings', 'Settings']]) {
+      const button = command(label, () => openPanel(key));
+      tabs.set(key, button);
+      nav.append(button);
+    }
+    const destination = element('label', 'destination', 'Batch destination');
+    const target = element('select');
+    for (const [value, text] of [['local', 'Local downloads'], ['jd', 'JDownloader']]) {
+      const option = element('option', '', text);
+      option.value = value;
+      target.append(option);
+    }
+    target.addEventListener('change', () => {
+      panel.local = target.value === 'local';
+      if (panel.view === 'select') {
+        // Preserve explicit host selection, even when some items become unavailable.
+        panel.chosen = new Set([...panel.chosen].filter(url => groups.has(url) && eligible(groups.get(url), panel.local)));
+      }
+      refreshPanel();
+    });
+    destination.append(target);
+    const body = element('section');
+    const footer = element('footer');
+    const hint = element('small');
+    const submit = command('', () => {
+      const batch = panel.batch;
+      if (!batch.length) return;
+      const selected = organizeLinks(batch);
+      const mixed = selected.some(b => b.mirrored);
+      const caution = mixed ? 'Multiple hosts for the same archive are selected. ' : '';
+      const hosts = [...new Set(selected.map(bundle => bundle.host))];
+      const from = hosts.length === 1 ? ' from ' + hosts[0] : ' from ' + hosts.length + ' hosts';
+      const local = panel.local;
+      const action = local ? 'Download ' : 'Send ';
+      const destination = local ? ' locally via Real-Debrid?' : ' to JDownloader?';
+      if (!window.confirm(caution + action + batch.length + ' selected links' + from + destination)) return;
+      const options = { hidden: new Set(panel.hidden) };
+      if (local) void downloadLocally(batch, options);
+      else void sendGroups(batch, options);
+    }, 'primary');
+    footer.append(hint, submit);
+    const notice = element('div', 'notice');
+    const inline = element('div', 'inline');
+    for (const node of [notice, inline]) {
+      node.setAttribute('aria-live', 'polite');
+      node.hidden = true;
+    }
+    dialog.append(header, nav, destination, inline, body, footer);
+    root.append(style, dock, dialog, notice);
+    document.documentElement.append(host);
+    panel = { root, dialog, dock, body, tabs, summary, submit, hint, notice, inline, destination, target, local: true,
+      chosen: new Set(), hidden: new Set(), batch: [] };
+    dialog.addEventListener('close', () => {
+      body.replaceChildren();
+      panel.batch = [];
+      panel.chosen.clear();
+      panel.hidden.clear();
+      refreshPanel();
+      panel.returnTo?.focus?.({ preventScroll: true });
+    });
+    window.addEventListener('keydown', event => {
+      if (!event.isTrusted || event.defaultPrevented || !event.altKey || !event.shiftKey ||
+          event.metaKey || event.ctrlKey || event.repeat || event.target?.isContentEditable ||
+          event.target?.matches?.('input,select,textarea,[role=textbox]')) return;
+      if (!['KeyJ', 'KeyS'].includes(event.code)) return;
+      event.preventDefault();
+      openPanel(event.code === 'KeyS' ? 'select' : 'quick');
+    });
+    window.addEventListener('pageshow', () => {
+      setMode(readDisplay());
+      syncRecent();
+    });
+    window.addEventListener('popstate', refreshPanel);
+    window.addEventListener('hashchange', refreshPanel);
+    if (typeof GM_addValueChangeListener === 'function') {
+      GM_addValueChangeListener(STORAGE.oauthGeneration, () => {
+        for (const group of groups.values()) {
+          if (group.files && group.identity !== currentOAuthGeneration()) {
+            group.files = null;
+            group.rd = '';
+            updateGroup(group, false);
+          }
+        }
+        refreshPanel();
+      });
+      GM_addValueChangeListener(siteKey, (_k, _old, _new, remote) => { if (remote) setMode(readDisplay()); });
+      if (canShare) GM_addValueChangeListener(LEDGER_KEY, (_k, _old, _new, remote) => { if (remote) syncRecent(); });
+    }
+    syncRecent(true);
+  }
+
+  async function connectFromMenu() {
+    const popup = window.open('', '_blank');
+    if (!popup) {
+      notify('Your browser blocked the authorization tab. Allow popups and try again.');
+      return;
+    }
+    preparePopup(popup, 'Preparing Real-Debrid authorization…');
+    try {
+      const { generation } = await connectOAuth(popup);
+      assertCurrentOAuthOperation(generation);
+      try { popup.close(); } catch { /* Nothing to close. */ }
+      notify('Real-Debrid OAuth was connected successfully.');
+    } catch (error) {
+      try { popup.close(); } catch { /* Nothing to close. */ }
+      notify(`Real-Debrid could not be connected.\n\n${error.message}`, 'Connection cancelled or failed. Retry from Settings.', true);
+    }
+    refreshPanel();
+  }
+
+  async function refreshHosts() {
+    try {
+      if (!await loadSupportedHosts(true)) return;
+      notify('The supported-host list was refreshed.');
+    } catch (error) {
+      const fallback = supportedDomains.size ? '\nThe cached list is still in use.' : '';
+      notify(`The supported-host list could not be refreshed.${fallback}\n\n${error.message}`, 'Host refresh failed.' + fallback, true);
+    }
+    refreshPanel();
   }
 
   function registerMenuCommands() {
     if (typeof GM_registerMenuCommand !== 'function') return;
-    GM_registerMenuCommand('Connect or reconnect Real-Debrid (OAuth)', async () => {
-      const popup = window.open('', '_blank');
-      if (!popup) {
-        window.alert('Your browser blocked the authorization tab. Allow popups and try again.');
-        return;
-      }
-      preparePopup(popup, 'Preparing Real-Debrid authorization…');
-      const generation = currentOAuthGeneration();
-      try {
-        await connectOAuth(popup);
-        assertCurrentOAuthOperation(generation);
-        try { popup.close(); } catch { /* Nothing to close. */ }
-        window.alert('Real-Debrid OAuth was connected successfully.');
-      } catch (error) {
-        try { popup.close(); } catch { /* Nothing to close. */ }
-        window.alert(`Real-Debrid could not be connected.\n\n${error.message}`);
-      }
+    GM_registerMenuCommand('Review page links', () => openPanel());
+    GM_registerMenuCommand('Download selected links locally', () => {
+      if (panel) panel.local = true;
+      openPanel('select');
     });
+    GM_registerMenuCommand('Downloader settings and diagnostics', () => openPanel('settings'));
+    GM_registerMenuCommand('Connect or reconnect Real-Debrid (OAuth)', connectFromMenu);
     GM_registerMenuCommand('Disconnect Real-Debrid on this browser', async () => {
       if (!window.confirm('Disconnect Real-Debrid and clear this browser’s saved OAuth session?')) return;
       const disconnect = disconnectOAuth();
-      window.alert('Real-Debrid was disconnected on this browser.');
+      notify('Real-Debrid was disconnected on this browser.');
       await disconnect;
+      refreshPanel();
     });
-    GM_registerMenuCommand('Refresh Real-Debrid supported hosts', async () => {
-      try {
-        if (!await loadSupportedHosts(true)) return;
-        window.alert('The supported-host list was refreshed.');
-      } catch (error) {
-        const fallback = supportedDomains.size ? '\nThe cached list is still in use.' : '';
-        window.alert(`The supported-host list could not be refreshed.${fallback}\n\n${error.message}`);
-      }
-    });
-    GM_registerMenuCommand('Send all supported page links to JDownloader', () => {
-      void sendPageLinksToJDownloader();
-    });
-    GM_registerMenuCommand('Show status and test JDownloader endpoint', () => {
-      void showConnectionStatus();
-    });
+    GM_registerMenuCommand('Refresh Real-Debrid supported hosts', refreshHosts);
+    GM_registerMenuCommand('Send all supported page links to JDownloader', sendPageLinksToJDownloader);
+    GM_registerMenuCommand('Show status and test JDownloader endpoint', showConnectionStatus);
   }
 
   async function initialize() {
@@ -1044,10 +2142,14 @@
     if (!document.body) return;
     try {
       // Keep observing through discovery outages so a later refresh can recover.
+      if (hasPanel) {
+        try { installPanel(); } catch {
+          console.warn('[RD + JD] Panel unavailable. Using inline controls.');
+        }
+      }
       startObserver();
       startSupportedHostsSync();
       await loadSupportedHosts();
-      rescanAllLinks();
     } catch (error) {
       console.error('[RD + JD] Initialization failed.', error);
     }

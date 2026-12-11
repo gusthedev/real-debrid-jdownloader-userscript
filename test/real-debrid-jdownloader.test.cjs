@@ -54,7 +54,7 @@ function createElementWrapper(tagName = 'div') {
     },
     matches(selector) {
       if (selector === 'a') return this.tagName === 'A';
-      if (selector === 'a[href]') return this.tagName === 'A' && this.hasAttribute('href');
+      if (selector.startsWith('a[href]')) return this.tagName === 'A' && this.hasAttribute('href');
       if (selector === '[data-rd-jd-controls]') return this.dataset.rdJdControls !== undefined;
       return false;
     },
@@ -125,7 +125,9 @@ function assertControls(link) {
   assert.ok(container, 'supported anchor should have controls');
   assert.equal(container.tagName, 'SPAN');
   assert.equal(container.dataset.rdJdControls, 'true');
-  assert.deepEqual(container.children.map(button => button.textContent), ['🔗', '📥']);
+  assert.equal(container.children.length, 2);
+  assert.match(container.children[0].attributes.get('aria-label'), /Real-Debrid|unlocked files/);
+  assert.match(container.children[1].attributes.get('aria-label'), /JDownloader/);
   for (const button of container.children) {
     assert.equal(button.type, 'button');
     assert.equal(typeof button.listeners.get('click'), 'function');
@@ -690,7 +692,7 @@ test('manual supported-host refresh recovers existing and dynamic links after in
 
 async function clickRealDebrid(link) {
   const button = assertControls(link).children[0];
-  button.listeners.get('click')({ preventDefault() {}, stopPropagation() {} });
+  button.listeners.get('click')({ currentTarget: button, preventDefault() {}, stopPropagation() {} });
   await settle();
 }
 
@@ -1112,17 +1114,19 @@ test('public core contains only intended public hostname literals', () => {
   const literalHosts = [...new Set(
     [...coreSource.matchAll(/https?:\/\/([a-z0-9.-]+)/gi)].map(match => match[1].toLowerCase())
   )].sort();
-  assert.deepEqual(literalHosts, ['api.real-debrid.com', 'oauth.net']);
+  // The SVG namespace identifies local icons and is never a network destination.
+  assert.deepEqual(literalHosts, ['api.real-debrid.com', 'oauth.net', 'www.w3.org']);
+  assert.equal(coreSource.match(/www\.w3\.org/g).length, 1);
+  assert.match(coreSource, /const ns = 'http:\/\/www\.w3\.org\/2000\/svg';/);
 });
 
 test('bulk command deduplicates supported links and sends them in one POST', async () => {
-  const harness = createHarness();
+  const harness = createHarness({ links: [
+    createAnchorWrapper('https://files.example/a'),
+    createAnchorWrapper('https://files.example/a'),
+    createAnchorWrapper('https://unsupported.example/b')
+  ] });
   await settle();
-  harness.document.links = [
-    { href: 'https://files.example/a' },
-    { href: 'https://files.example/a' },
-    { href: 'https://unsupported.example/b' }
-  ];
 
   harness.menuCommands.get('Send all supported page links to JDownloader')();
   await settle();
@@ -1149,7 +1153,9 @@ test('JDownloader HTTP failures are reported instead of showing success', async 
     }
   });
   await settle();
-  harness.document.links = [{ href: 'https://files.example/a' }];
+  const link = createAnchorWrapper('https://files.example/a');
+  harness.document.links = [link];
+  harness.getMutationCallback()([{ type: 'attributes', target: link }]);
 
   harness.menuCommands.get('Send all supported page links to JDownloader')();
   await settle();
@@ -1170,7 +1176,9 @@ test('JDownloader interface-level failure is rejected even with HTTP 200', async
     }
   });
   await settle();
-  harness.document.links = [{ href: 'https://files.example/a' }];
+  const link = createAnchorWrapper('https://files.example/a');
+  harness.document.links = [link];
+  harness.getMutationCallback()([{ type: 'attributes', target: link }]);
 
   harness.menuCommands.get('Send all supported page links to JDownloader')();
   await settle();
@@ -1191,7 +1199,9 @@ test('cross-origin authentication redirects are not treated as JDownloader succe
     }
   });
   await settle();
-  harness.document.links = [{ href: 'https://files.example/a' }];
+  const link = createAnchorWrapper('https://files.example/a');
+  harness.document.links = [link];
+  harness.getMutationCallback()([{ type: 'attributes', target: link }]);
 
   harness.menuCommands.get('Send all supported page links to JDownloader')();
   await settle();
@@ -1234,7 +1244,7 @@ test('mutation batching prunes a pending child when its parent is also pending',
   await settle();
   const child = new harness.FakeElement();
   const parent = new harness.FakeElement();
-  parent.children.push(child);
+  parent.append(child);
 
   harness.getMutationCallback()([{ type: 'childList', removedNodes: [], addedNodes: [child, parent] }]);
   await new Promise(resolve => setTimeout(resolve, 180));
@@ -1264,6 +1274,7 @@ test('initial scan processes wrapped anchors while preserving anchor and support
   const sameRealmAnchor = new harness.FakeAnchor();
   sameRealmAnchor.setAttribute('href', 'https://files.example/same-realm');
   harness.document.links.push(sameRealmAnchor);
+  harness.getMutationCallback()([{type:'attributes', target:sameRealmAnchor}]);
   await settle();
 
   [supported, subdomain, sameRealmAnchor].forEach(assertControls);
@@ -1359,7 +1370,7 @@ test('a burst of sibling roots is deduplicated once before scanning', async () =
   harness.getMutationCallback()([{ type: 'childList', removedNodes: [], addedNodes: roots }]);
   await new Promise(resolve => setTimeout(resolve, 180));
   assert(roots.every(root => root.scanCount === 1));
-  assert(comparisons <= 40 * 39, 'the same batch must not repeat containment checks while enqueueing');
+  assert.equal(comparisons, 0, 'no pairwise sibling comparisons');
 });
 
 // Drive the existing 150 ms batch deterministically, without wall-clock sleeps.
@@ -1410,9 +1421,9 @@ test('moving an anchor reuses its active controls and preserves request completi
   const h = await createMutationHarness();
   const controls = assertControls(h.link);
   const button = controls.children[1];
-  button.listeners.get('click')({ preventDefault() {}, stopPropagation() {} });
+  button.listeners.get('click')({ currentTarget: button, preventDefault() {}, stopPropagation() {} });
   assert.equal(button.disabled, true);
-  assert.equal(button.textContent, '⏳');
+  assert.equal(button.textContent, 'Sending…');
   assert.equal(h.requests.length, 1);
 
   const destination = createElementWrapper();
@@ -1426,16 +1437,14 @@ test('moving an anchor reuses its active controls and preserves request completi
   assert.deepEqual(h.parent.children, []);
   assert.deepEqual(destination.children, [h.link, controls]);
   assert.equal(button.disabled, true);
-  assert.equal(button.textContent, '⏳');
+  assert.equal(button.textContent, 'Sending…');
 
   h.requests[0].onload({ status: 200, responseText: 'success', finalUrl: h.requests[0].url });
   await settle();
-  assert.equal(button.textContent, '✅');
-  assert.equal(h.timers.length, 1);
-  assert.equal(h.timers[0].milliseconds, 1800);
-  h.timers.shift().callback();
+  assert.equal(button.textContent, '✓ Accepted');
+  assert.equal(h.timers.length, 0, 'the accepted status stays visible');
   assert.equal(button.disabled, false);
-  assert.equal(button.textContent, '📥');
+  assert.match(button.title, /Send again/);
 });
 
 test('reinserting an anchor before cleanup preserves its controls across observer deliveries', async t => {
@@ -1543,7 +1552,7 @@ test('pending removal uses current URL and controls after href changes', async (
   h.childList([h.link]);
   h.flush();
   assert.equal(h.link.nextSibling, replacement, 'old cleanup must not remove current controls');
-  replacement.children[1].listeners.get('click')({ preventDefault() {}, stopPropagation() {} });
+  replacement.children[1].listeners.get('click')({ currentTarget: replacement.children[1], preventDefault() {}, stopPropagation() {} });
   assert.equal(new URLSearchParams(h.requests[0].data).get('urls'), h.link.href);
 
   h.link.remove();
@@ -1832,4 +1841,58 @@ test('malformed shared cache falls back to legacy data and is replaced on refres
   const state = h.storage.get('rdSupportedHostsStateV1');
   assert.equal(state.accepted, state.requested);
   assert.ok(state.updatedAt > 0);
+});
+
+test('warm and cold startup each scan the document once', async () => {
+  for (const warm of [false, true]) {
+    const link = createAnchorWrapper('https://files.example/a');
+    const h = createHarness({ links: [link], storage: warm ? {} : { rdHosts: [], rdHostsUpdated: 0 },
+      requestHandler(req) { respondJson(req, 200, ['files.example']); } });
+    await settle();
+    assertControls(link);
+    assert.equal(h.document.scanCount, 1);
+  }
+});
+
+test('a direct reconnect retires prior unlocks even without explicit disconnect', async t => {
+  for (const status of [200, 401]) await t.test(String(status), async () => {
+    const link = createAnchorWrapper('https://files.example/a');
+    const h = createHarness({ links: [link], immediateTimers: true, storage: oauthSession(true), requestHandler() {} });
+    await settle();
+    await clickRealDebrid(link);
+    const original = await pendingRequest(h, '/unrestrict/link');
+    const connection = h.menuCommands.get(connectCommand)();
+    await finishAuthorization(h);
+    await connection;
+    const saved = new Map(h.storage);
+    respondJson(original, status, status === 401 ? { error_code: 8 } : { download: 'https://files.example/result' });
+    await settle();
+    assert.equal(h.requests.length, 4);
+    assert.equal(h.popups[0].location.href, '');
+    assert.equal(h.popups[0].closed, true);
+    assert.deepEqual(h.storage, saved);
+    assert.match(h.alerts.at(-1), /cancelled/);
+  });
+});
+
+test('device login cannot inherit a prior refresh token on incomplete authorization', async () => {
+  const h = createHarness({ storage: oauthSession(true), immediateTimers: true, requestHandler() {} });
+  const saved = new Map(h.storage);
+  const connection = h.menuCommands.get(connectCommand)();
+  respondToDeviceAuthorization(await pendingRequest(h, '/device/code'));
+  respondToDeviceAuthorization(await pendingRequest(h, '/device/credentials'));
+  respondJson(await pendingRequest(h, '/token'), 200, { access_token: 'different', expires_in: 3600 });
+  await connection;
+  assert.deepEqual(h.storage, saved);
+  assert.match(h.alerts.at(-1), /incomplete/);
+});
+
+test('an aborted request releases the shared host request and permits recovery', async () => {
+  const h = createHarness({ storage: { rdHosts: [], rdHostsUpdated: 0 }, requestHandler() {} });
+  h.requests[0].onabort();
+  await settle();
+  const refresh = h.menuCommands.get('Refresh Real-Debrid supported hosts')();
+  respondJson(h.requests[1], 200, ['files.example']);
+  await refresh;
+  assert.deepEqual(Array.from(storedHosts(h)), ['files.example']);
 });
