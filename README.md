@@ -2,12 +2,18 @@
 
 This repository contains the shared, endpoint-free core for a Tampermonkey userscript that adds Real-Debrid and JDownloader buttons beside supported host links. JDownloader success is shown only after its configured endpoint returns HTTP 2xx and the Flash interface reports `success`.
 
-## Features
+## Downloading with shared core 7.5.0
 
-- Unlock an individual supported link with Real-Debrid OAuth.
-- Send an individual supported link to JDownloader with verified HTTP status.
-- Send all unique supported links on the current page to JDownloader in one confirmed request.
-- Show local OAuth expiry, supported-host cache state, and the configured endpoint hostname, then perform a harmless JDownloader connectivity check.
+**Download** unlocks the link with Real-Debrid and opens it locally. **Send to JD** sends the original supported URL to JDownloader. Each destination tracks its own results. A JDownloader send never prevents a local download.
+
+Open **Page links** with the link count at the bottom of a page, the Tampermonkey menu or Option/Alt + Shift + J. Option/Alt + Shift + S opens **Select links**. Escape closes the panel. Keyboard shortcuts ignore text fields.
+
+- **Quick actions** groups repeated URLs and shows persistent results alongside each link. Change **Batch destination** from the default **Local downloads** to **JDownloader** for the other service.
+- **Multipart archives** appear by host and archive name. For example, if two mirrors each have five parts, choose **Download 5** on one host to request them in order, or **Select only** to review or edit the selection. Mirrored sets start unchecked. The script recognizes numbered `.part01.rar`, ZIP/7z equivalents, optional trailing `.html`, and numbered volumes such as `.7z.001`. Missing or repeated part numbers disable the group shortcut. A gap beyond the highest visible part on any supported mirror cannot be inferred. Grouping depends on recognizable filenames and the supported-host list.
+- **Select links** starts with eligible visible links. Hidden links require explicit selection. Review and confirm the destination and count. JDownloader receives one request per batch. Only its verified response means **Accepted**. For an uncertain delivery, check JDownloader before deliberately resending.
+- **Local batches** use a single results tab. Keep it and the original page open. Real-Debrid unlocks the files in sequence, then the results tab requests the downloads. **Stop remaining requests** stops the queue. Browser permissions, response headers and site restrictions can affect saving. Check Downloads and use the individual file links if needed. The script cannot verify a file was saved to disk. **Files** reopens available results without another unlock.
+- **History** shows the latest action per destination and URL on this page, up to 100 entries. Retry rejected requests separately. Successful parts stay out of the next batch. Results and generated download links are held in page memory.
+- **Settings** lets you choose full, compact or hidden controls for this hostname. Reopen hidden controls from the menu. Check the active core, host synchronization, local OAuth status and JDownloader connectivity here. The test sends an empty URL list.
 
 ## Privacy model
 
@@ -27,13 +33,17 @@ This repository contains the shared, endpoint-free core for a Tampermonkey users
 
 The loader periodically checks this repository for an updated core and keeps a last-known-good cached copy for offline or GitHub-outage fallback. This makes the GitHub repository a trusted code source; review repository changes and protect the GitHub account with strong authentication.
 
-Loader **1.1.3** fetches the current `main` core through GitHub's Contents API with raw media and requires a valid semantic `@version` in its userscript header. It retains the hourly update interval (five-minute retries without a cached core). **Check for shared-core updates now** bypasses caching and revalidates the stored ETag; a changed core is saved for the next page load.
+Loader **1.1.4** fetches the current `main` core through GitHub's Contents API with raw media and requires a valid semantic `@version` in its userscript header. It retains the hourly update interval (five-minute retries without a cached core), avoids validating the warm cache twice on a scheduled check and releases the update guard on cancellation. **Check for shared-core updates now** revalidates the stored ETag. Reload after a changed core is saved. The new UI works with the existing 1.1.3 grants.
 
 When upgrading an existing local loader, preserve your private endpoint, endpoint `@connect` hostname, and `excludedDomains`. Loader **1.1.3** adds `// @grant GM_addValueChangeListener`, which shared core **7.3.0** needs for live supported-host synchronization. Add this grant to your existing local loader (or apply the example loader update while retaining your private configuration), save, and reload all open pages. If upgrading from a pre-1.1.2 loader, also change the GitHub `@connect` entry from `raw.githubusercontent.com` to `api.github.com` along with the loader code. Updating the shared core alone cannot grant permissions to your locally installed loader.
 
 Without the new grant, the core remains usable and logs an upgrade instruction, but idle tabs cannot receive host-cache updates or repair concurrent writes through storage events. Tabs running older core versions must also be reloaded to participate.
 
 ## Stored values
+
+Only display preferences and temporary send metadata are new. The current hostname's display mode is stored under `rdJd.display.<hostname>`. On pages with Web Crypto, `rdJd.recent.v1` stores destination-specific SHA-256 fingerprints, operation IDs, timing and states. It contains no URLs, filenames, server addresses, or tokens. Pending actions become uncertain after 30 seconds without a result. Finished entries are capped at 500, expire after 30 minutes and are pruned on use. In-page results can remain for the current page.
+
+The same loader can share state across tabs with the value listener. A short reservation and ownership recheck reduce concurrent duplicates. This is best effort because storage events can be delayed and writes are not transactional. Without Web Crypto, duplicate checks apply within the page. Separate browsers, devices and installations do not share this state.
 
 Tampermonkey stores the supported-host cache and the Real-Debrid OAuth client ID, generated client secret, access token, refresh token, and expiry time. These values are never part of this repository.
 
@@ -42,6 +52,8 @@ Core 7.3.0 stores host domains, their accepted timestamp, and non-secret request
 The status command reports only whether the OAuth fields exist and when the access token expires. It never displays their values. Its JDownloader check submits the normal form fields with an empty `urls` value, so it does not add a download; it accepts either documented Flash-interface result as proof that the interface itself is reachable.
 
 ## OAuth disconnect and recovery
+
+Every completed device authorization replaces the session identity, including a direct reconnect. An older unlock cannot retry against a replacement session. An incomplete device response cannot inherit the old client's refresh token. Only a refresh of the current session can reuse its existing refresh token.
 
 Since shared core **7.2.7**, the script clears local OAuth credentials immediately when you confirm **Disconnect Real-Debrid on this browser**, then attempts to invalidate the previous access token remotely. A failed remote request does not restore local credentials. A new connection can start while that request is still pending.
 
@@ -68,9 +80,10 @@ Removed anchors and their injected buttons are reconciled in the existing 150 ms
 
 Development requires Node.js `>=26.13.1`. Use the version pinned in `.node-version` to match CI.
 
-Run the dependency-free Node test suite with:
+Install the locked test dependencies and run the Node suite. jsdom is used only for development. The userscript has no runtime package dependencies.
 
 ```sh
+npm ci --ignore-scripts
 npm test
 ```
 

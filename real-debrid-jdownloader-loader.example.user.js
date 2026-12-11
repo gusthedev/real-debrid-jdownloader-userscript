@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader Loader
 // @namespace    local.real-debrid.jdownloader.loader
-// @version      1.1.3
+// @version      1.1.4
 // @description  Loads the shared Real-Debrid/JDownloader script with private local configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -134,7 +134,7 @@
     window.alert(`[RD + JD loader] ${message}`);
   }
 
-  function checkForSharedCoreUpdate({ manual = false, executeIfEmpty = false } = {}) {
+  function checkForSharedCoreUpdate({ manual = false, executeIfEmpty = false, previousSource = readCachedSource() } = {}) {
     if (updateInFlight) {
       if (manual) notifyManual('An update check is already running.');
       return;
@@ -143,7 +143,6 @@
     updateInFlight = true;
     GM_setValue(STORAGE.lastAttempt, Date.now());
 
-    const previousSource = readCachedSource();
     const etag = previousSource ? GM_getValue(STORAGE.etag, '') : '';
     const headers = {
       Accept: 'application/vnd.github.raw+json',
@@ -162,53 +161,60 @@
       if (manual) notifyManual(`${message}${suffix}`);
     }
 
-    GM_xmlhttpRequest({
-      method: 'GET',
-      url: manual ? `${SHARED_SCRIPT_URL}&tm_refresh=${Date.now()}` : SHARED_SCRIPT_URL,
-      headers,
-      timeout: REQUEST_TIMEOUT,
-      onload(response) {
-        updateInFlight = false;
+    try {
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: manual ? `${SHARED_SCRIPT_URL}&tm_refresh=${Date.now()}` : SHARED_SCRIPT_URL,
+        headers,
+        timeout: REQUEST_TIMEOUT,
+        onload(response) {
+          updateInFlight = false;
 
-        if (response.status === 304 && previousSource) {
-          if (manual) notifyManual(`The shared core is current (${sharedCoreVersion(previousSource)}).`);
-          return;
+          if (response.status === 304 && previousSource) {
+            if (manual) notifyManual(`The shared core is current (${sharedCoreVersion(previousSource)}).`);
+            return;
+          }
+          if (response.status !== 200) {
+            fail(`GitHub returned HTTP ${response.status}.`);
+            return;
+          }
+
+          const nextSource = response.responseText;
+          if (!isValidSharedCore(nextSource)) {
+            fail('GitHub returned an invalid shared core; it was not saved.');
+            return;
+          }
+
+          const changed = nextSource !== previousSource;
+          GM_setValue(STORAGE.source, nextSource);
+          const nextEtag = responseHeader(response, 'etag');
+          if (nextEtag) GM_setValue(STORAGE.etag, nextEtag);
+          else GM_deleteValue(STORAGE.etag);
+
+          if (executeIfEmpty && !previousSource) executeSharedCore(nextSource);
+
+          const version = sharedCoreVersion(nextSource);
+          if (manual) {
+            notifyManual(changed
+              ? `Shared core ${version} was saved. Reload the page to use it.`
+              : `The shared core is current (${version}).`);
+          } else if (changed && previousSource) {
+            console.info(`[RD + JD loader] Shared core ${version} cached for the next page load.`);
+          }
+        },
+        onerror(error) {
+          fail('The shared core update check failed.', error);
+        },
+        onabort() {
+          fail('The shared core update was cancelled.');
+        },
+        ontimeout() {
+          fail('The shared core update check timed out.');
         }
-        if (response.status !== 200) {
-          fail(`GitHub returned HTTP ${response.status}.`);
-          return;
-        }
-
-        const nextSource = response.responseText;
-        if (!isValidSharedCore(nextSource)) {
-          fail('GitHub returned an invalid shared core; it was not saved.');
-          return;
-        }
-
-        const changed = nextSource !== previousSource;
-        GM_setValue(STORAGE.source, nextSource);
-        const nextEtag = responseHeader(response, 'etag');
-        if (nextEtag) GM_setValue(STORAGE.etag, nextEtag);
-        else GM_deleteValue(STORAGE.etag);
-
-        if (executeIfEmpty && !previousSource) executeSharedCore(nextSource);
-
-        const version = sharedCoreVersion(nextSource);
-        if (manual) {
-          notifyManual(changed
-            ? `Shared core ${version} was saved. Reload the page to use it.`
-            : `The shared core is current (${version}).`);
-        } else if (changed && previousSource) {
-          console.info(`[RD + JD loader] Shared core ${version} cached for the next page load.`);
-        }
-      },
-      onerror(error) {
-        fail('The shared core update check failed.', error);
-      },
-      ontimeout() {
-        fail('The shared core update check timed out.');
-      }
-    });
+      });
+    } catch (error) {
+      fail('The shared core update could not start.', error);
+    }
   }
 
   GM_registerMenuCommand('Check for shared-core updates now', () => {
@@ -221,6 +227,6 @@
   const lastAttempt = Number(GM_getValue(STORAGE.lastAttempt, 0)) || 0;
   const retryInterval = cachedSource ? UPDATE_INTERVAL : EMPTY_CACHE_RETRY_INTERVAL;
   if (Date.now() - lastAttempt >= retryInterval) {
-    checkForSharedCoreUpdate({ executeIfEmpty: !cachedSource });
+    checkForSharedCoreUpdate({ executeIfEmpty: !cachedSource, previousSource: cachedSource });
   }
 })();
