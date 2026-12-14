@@ -1120,6 +1120,18 @@ test('public core contains only intended public hostname literals', () => {
   assert.match(coreSource, /const ns = 'http:\/\/www\.w3\.org\/2000\/svg';/);
 });
 
+test('bulk command without the panel warns about parts from different folders before sending', async () => {
+  const harness = createHarness({ confirmResult: false, links: [
+    createAnchorWrapper('https://files.example/a/Archive.part1.rar'),
+    createAnchorWrapper('https://files.example/b/Archive.part2.rar')
+  ] });
+  await settle();
+  harness.menuCommands.get('Send all supported page links to JDownloader')();
+  await settle();
+  assert.match(harness.confirmations[0], /different folders/i);
+  assert.equal(harness.requests.length, 0);
+});
+
 test('bulk command deduplicates supported links and sends them in one POST', async () => {
   const harness = createHarness({ links: [
     createAnchorWrapper('https://files.example/a'),

@@ -183,7 +183,7 @@ test('keyboard navigation, display preferences, diagnostics and focus return', a
   h.key('KeyJ');
   assert.equal(h.get('dialog').open, true);
   h.click(h.action('Settings'));
-  assert.match(h.get('section').textContent, /Shared core 7.5.0/);
+  assert.match(h.get('section').textContent, /Shared core 7\.5\.1/);
   const setMode = mode => {
     const select = h.get('section select');
     select.value = mode;
@@ -288,6 +288,134 @@ function archive(host, parts, suffix, title = 'Studio.Session') {
     return '<a href="' + url + '">' + url + '</a>';
   }).join('');
 }
+
+test('archive paths: unrelated folders stay unchecked for both destinations and warn before manual submission', async t => {
+  const h = await page(t, '<a href="https://files.example/folder-A/Archive.part1.rar">One</a>' +
+    '<a href="https://files.example/folder-B/Archive.part2.rar">Two</a>' + sample);
+  h.w.confirm = message => { h.prompts.push(message); return false; };
+  for (const local of [true, false]) {
+    if (local) h.key('KeyS');
+    else await h.useJD();
+    const checked = [...h.root.querySelectorAll('.row input:checked')];
+    assert.equal(checked.length, 1, 'only the unrelated standalone file should be selected');
+    assert.match(checked[0].closest('.row').textContent, /North Pier/);
+    assert.match(h.get('.bundle .warn').textContent, /different folders/i);
+    h.click(h.get('footer .primary'));
+    assert.doesNotMatch(h.prompts.at(-1), /different folders/i);
+    h.click(h.get('.bundle .primary'));
+    assert.match(h.prompts.at(-1), /different folders/i);
+    assert.match(h.prompts.at(-1), local ? /locally/ : /JDownloader/);
+    h.click(h.get('.bundle button'));
+    assert.equal(h.root.querySelectorAll('.row input:checked').length, 2);
+    h.click(h.get('footer .primary'));
+    assert.match(h.prompts.at(-1), /different folders/i);
+    assert.match(h.prompts.at(-1), local ? /locally/ : /JDownloader/);
+  }
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.popups.length, 0);
+});
+
+test('archive paths: a late collision clears automatic picks but leaves deliberate choices alone', async t => {
+  const h = await page(t, '<a href="https://files.example/a/Archive.part1.rar">One</a>' + sample);
+  h.key('KeyS');
+  const checked = () => h.root.querySelectorAll('.row input:checked').length;
+  assert.equal(checked(), 2);
+  h.d.querySelector('main').insertAdjacentHTML('beforeend',
+    '<a href="https://files.example/b/Archive.part2.rar">Two</a>');
+  await wait(200);
+  assert.match(h.get('.bundle .warn').textContent, /different folders/i);
+  assert.equal(checked(), 1);
+  h.get('.row input').click();
+  assert.equal(checked(), 2);
+  h.click(h.get('.bundle button'));
+  assert.equal(checked(), 2);
+  const target = h.get('.destination select');
+  target.value = 'jd';
+  target.dispatchEvent(new h.w.Event('change'));
+  assert.equal(checked(), 2);
+});
+
+test('archive paths: matching parents ignore query and fragment differences and preserve signed URLs', async t => {
+  const urls = [1, 2].map(n => 'https://files.example/set%2Fone/Archive.part' + n + '.rar?sig=A%2BB&n=' + n + '#v' + n);
+  const h = await page(t, [urls[1], urls[0], urls[0]].map(url => '<a href="' + url + '">File</a>').join(''));
+  await h.useJD();
+  assert.equal(h.get('.bundle .warn'), null);
+  assert.equal(h.root.querySelectorAll('.row input:checked').length, 2);
+  h.click(h.get('footer .primary'));
+  await wait(180);
+  assert.equal(h.requests.length, 1);
+  assert.deepEqual(new URLSearchParams(h.requests[0].data).get('urls').split('\r\n'), urls);
+  h.respond(h.requests[0]);
+  await tick();
+});
+
+test('archive paths: per-file IDs keep one ordered bundle per mirror and a confirmed host action', async t => {
+  const shared = storage();
+  shared.data.set('rdHosts', ['one.example', 'two.example']);
+  const path = (host, n) => host === 'one'
+    ? 'https://one.example/file/' + String(n).repeat(32) + '/Mix.part' + n + '.rar.html'
+    : 'https://two.example/view/X7AH48R31D9B' + n + '/Mix.part' + n + '.rar';
+  const h = await page(t, ['one', 'two'].flatMap(host => [2, 1].map(n =>
+    '<a href="' + path(host, n) + '">Mirror</a>')).join(''), shared);
+  await h.useJD();
+  assert.equal(h.root.querySelectorAll('.bundle').length, 2);
+  assert.equal(h.root.querySelectorAll('.row input:checked').length, 0);
+  h.get('.bar input').click();
+  h.w.confirm = message => { h.prompts.push(message); return false; };
+  h.click(h.get('footer .primary'));
+  assert.match(h.prompts.at(-1), /different folders/i);
+  assert.match(h.prompts.at(-1), /Multiple hosts/);
+  h.w.confirm = message => { h.prompts.push(message); return true; };
+  const first = h.get('.bundle');
+  assert.match(first.textContent, /one.example · 2 parts/);
+  h.click(first.querySelector('.primary'));
+  assert.match(h.prompts.at(-1), /different folders/i);
+  await wait(180);
+  assert.equal(h.requests.length, 1);
+  assert.deepEqual(new URLSearchParams(h.requests[0].data).get('urls').split('\r\n'), [path('one', 1), path('one', 2)]);
+  h.respond(h.requests[0]);
+  await tick();
+});
+
+test('archive paths: confirmed local downloads keep per-file IDs, signed URLs and part order', async t => {
+  const shared = storage();
+  shared.data.set('rdOauthAccessToken', 'local-test');
+  shared.data.set('rdOauthAccessTokenExpiresAt', Date.now() + 600000);
+  const urls = [1, 2].map(n => 'https://files.example/file/id-' + n + '/Pack.part' + n + '.zip?sig=a%2Fb&n=' + n + '#x');
+  const h = await page(t, [urls[1], urls[0]].map(url => '<a href="' + url + '">Part</a>').join(''), shared);
+  h.key('KeyS');
+  assert.equal(h.root.querySelectorAll('.bundle').length, 1);
+  assert.equal(h.get('footer .primary').disabled, true);
+  h.click(h.get('.bundle button'));
+  h.click(h.get('footer .primary'));
+  assert.match(h.prompts[0], /different folders/i);
+  assert.doesNotMatch(h.prompts[0], /sig=|id-/);
+  assert.equal(h.popups.length, 1);
+  await wait(180);
+  for (const [index, url] of urls.entries()) {
+    const request = h.requests[index];
+    assert.equal(new URLSearchParams(request.data).get('link'), url);
+    h.respond(request, JSON.stringify({ download: 'https://direct.example/item' + index }));
+    await tick();
+  }
+  assert.equal(h.requests.length, 2);
+});
+
+test('archive paths: comparison preserves case and encoded separators alongside existing part warnings', async t => {
+  const h = await page(t, '<a href="https://files.example/set%2Fone/Session.7z.001">A</a>' +
+    '<a href="https://files.example/set/one/Session.7z.003">B</a>' +
+    '<a href="https://files.example/set/one/Session.7z.003?copy=2">C</a>' +
+    '<a href="https://files.example/Set/Files.7z.001">D</a>' +
+    '<a href="https://files.example/set/Files.7z.002">E</a>');
+  h.key('KeyS');
+  assert.equal(h.root.querySelectorAll('.bundle .warn').length, 2);
+  const warning = h.get('.bundle .warn').textContent;
+  assert.match(warning, /different folders/i);
+  assert.match(warning, /Missing 2/);
+  assert.match(warning, /Repeated part numbers/);
+  assert.equal(h.get('.bundle').querySelector('.primary'), null);
+  assert.equal(h.get('footer .primary').disabled, true);
+});
 
 test('one-click host batch orders only its five parts across mirrored .rar.html and .rar links', async t => {
   const shared = storage();
