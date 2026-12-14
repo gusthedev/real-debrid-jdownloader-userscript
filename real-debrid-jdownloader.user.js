@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.5.0
+// @version      7.5.1
 // @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '7.5.0';
+  const CORE_VERSION = '7.5.1';
   const RD_API_BASE = 'https://api.real-debrid.com/rest/1.0';
   const RD_OAUTH_BASE = 'https://api.real-debrid.com/oauth/v2';
   const RD_PUBLIC_CLIENT_ID = 'X245A4XAIBGVM';
@@ -993,7 +993,8 @@
     }
     const links = pageLinks().filter(group => readyToSend(group) && present(group, false));
     if (!links.length) return notify('No unique Real-Debrid-supported links were found on this page.');
-    if (window.confirm('Send ' + links.length + ' unique supported links to JDownloader?')) await sendGroups(links);
+    const caution = pathCaution(organizeLinks(links, false));
+    if (window.confirm(caution + 'Send ' + links.length + ' unique supported links to JDownloader?')) await sendGroups(links);
   }
 
   function downloadFiles(response) {
@@ -1712,9 +1713,10 @@
 
   // A URL ending in ".rar.html" and an ordinary ".rar" can describe the same part.
   // Only the display/grouping key is decoded. Keep the submitted URL byte-for-byte.
-  function archivePart(group) {
-    const path = new URL(group.url).pathname;
-    let tail = path.split('/').filter(Boolean).pop() || '';
+  function archivePart(group, pathname) {
+    const path = pathname.replace(/\/+$/, '');
+    const start = path.lastIndexOf('/') + 1;
+    let tail = path.slice(start);
     try { tail = decodeURIComponent(tail); } catch { /* Use the encoded name. */ }
     for (const candidate of [tail, describeLink(group)]) {
       const filename = candidate.replace(/\.html?$/i, '').trim();
@@ -1725,25 +1727,33 @@
       const number = Number(part ? part[2] : volume[3]);
       if (!number) continue;
       const suffix = part ? 'part.' + part[3] : volume[2] + '.volume';
-      return { stem, key: (stem + '.' + suffix).toLowerCase(), number };
+      return { stem, key: (stem + '.' + suffix).toLowerCase(), number, parent: path.slice(0, start) };
     }
     return null;
+  }
+
+  const PATH_WARNING = 'Parts use different folders or file IDs. Check that they belong to the same archive.';
+
+  function pathCaution(bundles) {
+    return bundles.some(b => b.mixedParents) ? PATH_WARNING + '\n\n' : '';
   }
 
   function organizeLinks(links, local = panel?.local) {
     const hosts = new Map();
     const mirrors = new Map();
     for (const group of links) {
-      const hostname = new URL(group.url).hostname;
+      const { hostname, pathname } = new URL(group.url);
       const host = supportedHost(hostname) || hostname;
       if (!hosts.has(host)) hosts.set(host, new Map());
       const bundles = hosts.get(host);
-      const part = archivePart(group);
+      const part = archivePart(group, pathname);
       const key = part?.key || '';
-      if (!bundles.has(key)) bundles.set(key, { host, name: part?.stem, key, items: [] });
+      if (!bundles.has(key)) bundles.set(key, { host, name: part?.stem, key, parent: part?.parent, items: [] });
       const bundle = bundles.get(key);
       bundle.items.push({ group, part: part?.number });
       if (part) {
+        // Hosts may use a different ID per file. Keep the bundle intact but require explicit selection.
+        if (part.parent !== bundle.parent) bundle.mixedParents = true;
         if (!mirrors.has(key)) mirrors.set(key, { highest: 0, bundles: new Set() });
         const mirror = mirrors.get(key);
         mirror.highest = Math.max(mirror.highest, part.number);
@@ -1776,9 +1786,9 @@
 
   function defaultSelection() {
     const links = organizeLinks(pageLinks())
-      .filter(b => !b.mirrored && !b.warning)
+      .filter(b => !b.mirrored && !b.warning && !b.mixedParents)
       .flatMap(b => b.available);
-    return new Set(links.map(group => group.url));
+    return new Map(links.map(group => [group.url, 'auto']));
   }
 
   function renderBundles(body, bundles, selecting, selected) {
@@ -1792,7 +1802,8 @@
       const total = items.length;
       const label = total + (name ? total === 1 ? ' part' : ' parts' : total === 1 ? ' link' : ' links');
       const info = metadata(host + ' · ' + label, name || 'Other links');
-      if (warning) info.append(element('div', 'warn state', warning));
+      const warnings = [warning, bundle.mixedParents && PATH_WARNING].filter(Boolean);
+      if (warnings.length) info.append(element('div', 'warn state', warnings.join(' · ')));
       const picked = selecting ? bundle.links.filter(group => selected.has(group)).length : 0;
       if (picked) {
         line.classList.add('picked');
@@ -1800,7 +1811,7 @@
       }
       const actions = element('div', 'bundle-actions');
       const choose = command('Select only', () => {
-        panel.chosen = new Set(available.map(g => g.url));
+        panel.chosen = new Map(available.map(g => [g.url, 'manual']));
         panel.hidden.clear();
         panel.view = 'select';
         refreshPanel();
@@ -1811,7 +1822,7 @@
       if (!warning) {
         const verb = local ? 'Download ' : 'Send ';
         const send = command(available.length ? verb + available.length : 'Skipped', () => {
-          if (!window.confirm(verb + available.length + ' visible, available links from ' + host +
+          if (!window.confirm(pathCaution([bundle]) + verb + available.length + ' visible, available links from ' + host +
             (name ? ' for ' + name : '') + (local ? ' locally via Real-Debrid?' : ' to JDownloader?'))) return;
           if (local) void downloadLocally(available);
           else void sendGroups(available);
@@ -1833,6 +1844,13 @@
     const parts = new Map(bundles.flatMap(b => b.items.map(item => [item.group, item.part])));
     const selecting = panel.view === 'select';
     const available = bundles.flatMap(b => b.available);
+    // A page can add another part while the panel is open. Only revoke automatic picks.
+    for (const bundle of bundles) {
+      if (!bundle.mixedParents) continue;
+      for (const { url } of bundle.links) {
+        if (panel.chosen.get(url) === 'auto') panel.chosen.delete(url);
+      }
+    }
     const selected = new Set(links.filter(group => eligible(group, panel.local) && panel.chosen.has(group.url) &&
       (present(group, false) || panel.hidden.has(group.url))));
     if (selecting) {
@@ -1841,7 +1859,7 @@
       const count = available.filter(g => panel.chosen.has(g.url)).length;
       const box = checkBox('Select visible links', count > 0 && count === available.length, value => {
         for (const group of available) {
-          if (value) panel.chosen.add(group.url);
+          if (value) panel.chosen.set(group.url, 'manual');
           else panel.chosen.delete(group.url);
         }
         refreshPanel();
@@ -1878,7 +1896,7 @@
         const label = element('label');
         const box = checkBox('Select ' + title, selected.has(group), value => {
           if (value) {
-            panel.chosen.add(group.url);
+            panel.chosen.set(group.url, 'manual');
             if (hidden) panel.hidden.add(group.url);
           } else {
             panel.chosen.delete(group.url);
@@ -2011,7 +2029,9 @@
       panel.local = target.value === 'local';
       if (panel.view === 'select') {
         // Preserve explicit host selection, even when some items become unavailable.
-        panel.chosen = new Set([...panel.chosen].filter(url => groups.has(url) && eligible(groups.get(url), panel.local)));
+        for (const url of panel.chosen.keys()) {
+          if (!groups.has(url) || !eligible(groups.get(url), panel.local)) panel.chosen.delete(url);
+        }
       }
       refreshPanel();
     });
@@ -2024,7 +2044,7 @@
       if (!batch.length) return;
       const selected = organizeLinks(batch);
       const mixed = selected.some(b => b.mirrored);
-      const caution = mixed ? 'Multiple hosts for the same archive are selected. ' : '';
+      const caution = pathCaution(selected) + (mixed ? 'Multiple hosts for the same archive are selected. ' : '');
       const hosts = [...new Set(selected.map(bundle => bundle.host))];
       const from = hosts.length === 1 ? ' from ' + hosts[0] : ' from ' + hosts.length + ' hosts';
       const local = panel.local;
@@ -2046,7 +2066,7 @@
     root.append(style, dock, dialog, notice);
     document.documentElement.append(host);
     panel = { root, dialog, dock, body, tabs, summary, submit, hint, notice, inline, destination, target, local: true,
-      chosen: new Set(), hidden: new Set(), batch: [] };
+      chosen: new Map(), hidden: new Set(), batch: [] };
     dialog.addEventListener('close', () => {
       body.replaceChildren();
       panel.batch = [];
