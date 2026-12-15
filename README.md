@@ -2,9 +2,11 @@
 
 This repository contains the shared, endpoint-free core for a Tampermonkey userscript that adds Real-Debrid and JDownloader buttons beside supported host links. JDownloader success is shown only after its configured endpoint returns HTTP 2xx and the Flash interface reports `success`.
 
-## Downloading with shared core 7.6.1
+## Downloading with shared core 7.6.2
 
 **Download** unlocks the link with Real-Debrid and opens it locally. **Send to JD** sends the original supported URL to JDownloader. Each destination tracks its own results. A JDownloader send never prevents a local download.
+
+YouTube links stay free of download buttons and are excluded from **Page links** and batch actions. This covers `youtube.com`, `youtu.be`, `youtube-nocookie.com` and their subdomains.
 
 Open **Page links** with the link count at the bottom of a page, the Tampermonkey menu or Option/Alt + Shift + J. Option/Alt + Shift + S opens **Select links**. Escape closes the panel. Keyboard shortcuts ignore text fields.
 
