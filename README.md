@@ -2,7 +2,7 @@
 
 This repository contains the shared, endpoint-free core for a Tampermonkey userscript that adds Real-Debrid and JDownloader buttons beside supported host links. JDownloader success is shown only after its configured endpoint returns HTTP 2xx and the Flash interface reports `success`.
 
-## Downloading with shared core 7.5.1
+## Downloading with shared core 7.6.0
 
 **Download** unlocks the link with Real-Debrid and opens it locally. **Send to JD** sends the original supported URL to JDownloader. Each destination tracks its own results. A JDownloader send never prevents a local download.
 
@@ -13,8 +13,16 @@ Open **Page links** with the link count at the bottom of a page, the Tampermonke
 - **Different folders or file IDs** can mean separate archives with the same name. These parts stay grouped but start unchecked. Some hosts give every part its own path, so a valid set can also trigger the warning. Verify the parts before confirming a local download or JDownloader send. Query strings and fragments do not affect this check and are preserved when sent.
 - **Select links** starts with eligible visible links. Hidden links require explicit selection. Review and confirm the destination and count. JDownloader receives one request per batch. Only its verified response means **Accepted**. For an uncertain delivery, check JDownloader before deliberately resending.
 - **Local batches** use a single results tab. Keep it and the original page open. Real-Debrid unlocks the files in sequence, then the results tab requests the downloads. **Stop remaining requests** stops the queue. Browser permissions, response headers and site restrictions can affect saving. Check Downloads and use the individual file links if needed. The script cannot verify a file was saved to disk. **Files** reopens available results without another unlock.
-- **History** shows the latest action per destination and URL on this page, up to 100 entries. Retry rejected requests separately. Successful parts stay out of the next batch. Results and generated download links are held in page memory.
+- **History** shows recent actions on this page (up to 100 timestamped entries) and links still protected against duplicates, including after a reload. **Files** reopens available results held in page memory. **Retry** retries a rejected request.
 - **Settings** lets you choose full, compact or hidden controls for this hostname. Reopen hidden controls from the menu. Check the active core, host synchronization, local OAuth status and JDownloader connectivity here. The test sends an empty URL list.
+
+### Downloading again
+
+- **Repeat an archive.** In **Quick actions**, choose **Local downloads** and find the host you want. If you already requested part 1 of 14, **Download 13** requests the remaining parts. **Download Again** requests all 14 in order, including part 1. Check the archive, host and count before confirming. This shortcut requires a complete visible sequence with no repeated numbers or active local requests.
+- **Reset one file.** Choose **Reset** in **History** for that file and destination, or beside a protected link in **Select links**. Confirm, then select the file again. Resetting a local download leaves the JDownloader result intact and vice versa.
+- **Start over on the page.** Choose **History → Clear History** to forget finished results for both destinations, including cached file links and temporary duplicate protection. Check any uncertain requests before retrying.
+
+Reset and Clear History keep active requests, downloaded files, settings and account connections intact. Neither starts a transfer or changes the JDownloader queue. Duplicate protection is shared for identical URLs across tabs using the same loader. Other tabs keep their own in-memory results. Unrelated URLs retain their protection.
 
 ## Privacy model
 
@@ -42,7 +50,7 @@ Without the new grant, the core remains usable and logs an upgrade instruction, 
 
 ## Stored values
 
-Only display preferences and temporary send metadata are new. The current hostname's display mode is stored under `rdJd.display.<hostname>`. On pages with Web Crypto, `rdJd.recent.v1` stores destination-specific SHA-256 fingerprints, operation IDs, timing and states. It contains no URLs, filenames, server addresses, or tokens. Pending actions become uncertain after 30 seconds without a result. Finished entries are capped at 500, expire after 30 minutes and are pruned on use. In-page results can remain for the current page.
+The current hostname's display mode is stored under `rdJd.display.<hostname>`. On pages with Web Crypto, `rdJd.recent.v1` stores destination-specific SHA-256 fingerprints, operation IDs, timing and states. It contains no URLs, filenames, server addresses, or tokens. Pending actions become uncertain after 30 seconds without a result or renewal. Multi-link local batches renew their protection every 15 seconds while running. Finished entries are capped at 500, expire after 30 minutes and are pruned on use. In-page results can remain for the current page.
 
 The same loader can share state across tabs with the value listener. A short reservation and ownership recheck reduce concurrent duplicates. This is best effort because storage events can be delayed and writes are not transactional. Without Web Crypto, duplicate checks apply within the page. Separate browsers, devices and installations do not share this state.
 
