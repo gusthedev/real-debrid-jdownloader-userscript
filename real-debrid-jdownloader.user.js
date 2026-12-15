@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.6.1
+// @version      7.6.2
 // @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '7.6.1';
+  const CORE_VERSION = '7.6.2';
   const RD_API_BASE = 'https://api.real-debrid.com/rest/1.0';
   const RD_OAUTH_BASE = 'https://api.real-debrid.com/oauth/v2';
   const RD_PUBLIC_CLIENT_ID = 'X245A4XAIBGVM';
@@ -679,8 +679,12 @@
     }
   }
 
+  // Page exclusions alone do not cover YouTube links on other sites.
+  const excludedLinkDomains = ['youtube.com', 'youtu.be', 'youtube-nocookie.com'];
+
   function supportedHost(host) {
     let hostname = normalizeHostname(host);
+    if (excludedLinkDomains.some(domain => isDomainOrSubdomain(hostname, domain))) return false;
     while (hostname) {
       if (supportedDomains.has(hostname)) return hostname;
       const dot = hostname.indexOf('.');
