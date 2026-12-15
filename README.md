@@ -2,7 +2,7 @@
 
 This repository contains the shared, endpoint-free core for a Tampermonkey userscript that adds Real-Debrid and JDownloader buttons beside supported host links. JDownloader success is shown only after its configured endpoint returns HTTP 2xx and the Flash interface reports `success`.
 
-## Downloading with shared core 7.6.0
+## Downloading with shared core 7.6.1
 
 **Download** unlocks the link with Real-Debrid and opens it locally. **Send to JD** sends the original supported URL to JDownloader. Each destination tracks its own results. A JDownloader send never prevents a local download.
 
@@ -12,7 +12,8 @@ Open **Page links** with the link count at the bottom of a page, the Tampermonke
 - **Multipart archives** appear by host and archive name. For example, if two mirrors each have five parts, choose **Download 5** on one host to request them in order, or **Select only** to review or edit the selection. Mirrored sets start unchecked. The script recognizes numbered `.part01.rar`, ZIP/7z equivalents, optional trailing `.html`, and numbered volumes such as `.7z.001`. Missing or repeated part numbers disable the group shortcut. A gap beyond the highest visible part on any supported mirror cannot be inferred. Grouping depends on recognizable filenames and the supported-host list.
 - **Different folders or file IDs** can mean separate archives with the same name. These parts stay grouped but start unchecked. Some hosts give every part its own path, so a valid set can also trigger the warning. Verify the parts before confirming a local download or JDownloader send. Query strings and fragments do not affect this check and are preserved when sent.
 - **Select links** starts with eligible visible links. Hidden links require explicit selection. Review and confirm the destination and count. JDownloader receives one request per batch. Only its verified response means **Accepted**. For an uncertain delivery, check JDownloader before deliberately resending.
-- **Local batches** use a single results tab. Keep it and the original page open. Real-Debrid unlocks the files in sequence, then the results tab requests the downloads. **Stop remaining requests** stops the queue. Browser permissions, response headers and site restrictions can affect saving. Check Downloads and use the individual file links if needed. The script cannot verify a file was saved to disk. **Files** reopens available results without another unlock.
+- **Local batches** use one results tab. Keep it and the original page open. Confirm **Download 14** once to unlock and request all 14 files in order. Allow downloads if your browser asks. Check the browser’s Downloads list to verify saves. The script can only track requests.
+- **Resume** appears on the original page for interrupted groups. If you close the results tab or use **Stop remaining requests**, choose **Resume** beside the host to request just the unlocked files still waiting. The links stay in memory until you leave the page and may expire. **Files** reopens available results without another unlock. Use **Reset** if you need a fresh link.
 - **History** shows recent actions on this page (up to 100 timestamped entries) and links still protected against duplicates, including after a reload. **Files** reopens available results held in page memory. **Retry** retries a rejected request.
 - **Settings** lets you choose full, compact or hidden controls for this hostname. Reopen hidden controls from the menu. Check the active core, host synchronization, local OAuth status and JDownloader connectivity here. The test sends an empty URL list.
 
