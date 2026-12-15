@@ -183,7 +183,7 @@ test('keyboard navigation, display preferences, diagnostics and focus return', a
   h.key('KeyJ');
   assert.equal(h.get('dialog').open, true);
   h.click(h.action('Settings'));
-  assert.match(h.get('section').textContent, /Shared core 7\.6\.0/);
+  assert.match(h.get('section').textContent, /Shared core 7\.6\.1/);
   const setMode = mode => {
     const select = h.get('section select');
     select.value = mode;
@@ -558,6 +558,13 @@ test('closing local results stops remaining requests and releases unrequested pa
   other.key('KeyS');
   assert.equal(other.get('footer .primary').textContent, 'Download 1 locally');
   assert.match(other.get('.row input:checked').closest('.row').textContent, /part2/);
+  h.click(h.action('Resume 1'));
+  await wait(175);
+  assert.equal(h.requests.length, 2, 'reuse the original unlock');
+  assert.deepEqual([...h.popups[1].document.querySelectorAll('iframe')].map(frame => frame.src),
+    ['https://direct.example/item2']);
+  assert.equal(other.get('footer .primary').disabled, true);
+  assert.equal(h.action('Resume 1'), undefined);
 });
 
 test('the account cannot change during local reservation or while unlocking the next part', async t => {
@@ -603,6 +610,151 @@ async function withHistory(t, markup, shared) {
   h.click(h.action('History'));
   return h;
 }
+
+// Model the transition from Safari's disposable about:blank to a committed
+// document. jsdom has no object URLs or window navigation of its own.
+function resultsNavigation(h) {
+  const url = 'blob:https://page.example/synthetic';
+  const committed = new JSDOM('', { url }).window;
+  const pending = new JSDOM('').window;
+  const revoked = [];
+  let blob, target;
+  h.w.URL.createObjectURL = value => { blob = value; return url; };
+  h.w.URL.revokeObjectURL = value => revoked.push(value);
+  const popup = {
+    document: pending.document, location: { replace(value) { target = value; } },
+    close() { this.closed = true; pending.close(); committed.close(); }
+  };
+  h.w.open = () => { h.popups.push(popup); return popup; };
+  return {
+    popup, revoked, url,
+    commit() {
+      assert.equal(target, url);
+      assert.equal(blob.type, 'text/html');
+      assert.equal(pending.document.querySelectorAll('iframe,a').length, 0);
+      popup.document = committed.document;
+    }
+  };
+}
+
+async function unlockPair(h, action = 'Download 2') {
+  h.key('KeyJ');
+  h.click(h.action(action));
+  await wait(170);
+  for (const n of [1,2]) {
+    h.respond(h.requests[n-1], JSON.stringify({download: 'https://direct.example/' + n + '?sig=abc#part'}));
+    await tick();
+  }
+}
+
+test('Safari batch waits for the new document, revokes its URL and dispatches both files in order', async t => {
+  const h = await page(t, archive('files.example', [2,1], ''), localStorageFixture());
+  const nav = resultsNavigation(h);
+  await unlockPair(h);
+  assert.deepEqual(nav.revoked, []);
+  nav.commit();
+  await wait(780);
+  assert.deepEqual(nav.revoked, [nav.url]);
+  assert.deepEqual([...nav.popup.document.querySelectorAll('iframe')].map(frame => frame.src),
+    ['https://direct.example/1?sig=abc#part', 'https://direct.example/2?sig=abc#part']);
+  assert.equal(h.shared.data.get(ledgerKey).filter(entry => entry.state === 'accepted').length, 2);
+  assert.doesNotMatch(h.d.documentElement.outerHTML, /direct\.example/);
+  assert.doesNotMatch(JSON.stringify([...h.shared.data]), /direct\.example/);
+});
+
+test('closing the results tab before navigation releases all claims and offers Resume', async t => {
+  const h = await page(t, archive('files.example', [1,2], ''), localStorageFixture());
+  const nav = resultsNavigation(h);
+  await unlockPair(h);
+  nav.popup.closed = true;
+  await wait(90);
+  assert.deepEqual(nav.revoked, [nav.url]);
+  assert.deepEqual(h.shared.data.get(ledgerKey), []);
+  assert.ok(h.action('Resume 2'));
+});
+
+test('an account change while the results tab loads prevents dispatch or reuse of old links', async t => {
+  const h = await page(t, archive('files.example', [1,2], ''), localStorageFixture());
+  const nav = resultsNavigation(h);
+  await unlockPair(h);
+  h.shared.data.set('rdOauthSessionGeneration', 'another');
+  nav.commit();
+  await wait(90);
+  assert.deepEqual(nav.revoked, [nav.url]);
+  assert.equal(nav.popup.document.querySelector('iframe,a'), null);
+  assert.deepEqual(h.shared.data.get(ledgerKey), []);
+  assert.equal(h.action('Resume 2'), undefined);
+  assert.ok(h.action('Download 2'));
+});
+
+test('an interrupted Download Again can resume without repeating the first file or unlocking twice', async t => {
+  const shared = localStorageFixture();
+  const second = protect(shared, 'https://files.example/file/id/Studio.Session.part2.rar');
+  const h = await page(t, archive('files.example', [1,2], ''), shared);
+  await wait(30);
+  await unlockPair(h, 'Download Again');
+  Object.defineProperty(h.popups[0], 'closed', {value:true});
+  await wait(720);
+  assert.deepEqual(shared.data.get(ledgerKey).find(entry => entry.key === second.key), second);
+  h.click(h.action('Resume 1'));
+  await wait(170);
+  assert.equal(h.requests.length, 2);
+  assert.deepEqual([...h.popups[1].document.querySelectorAll('iframe')].map(frame => frame.src),
+    ['https://direct.example/2?sig=abc#part']);
+  assert.equal(h.action('Resume 1'), undefined);
+  assert.notEqual(shared.data.get(ledgerKey).find(entry => entry.key === second.key).owner, second.owner);
+});
+
+test('Resume protects a newer request from a different tab even if the panel is stale', async t => {
+  const shared = localStorageFixture();
+  const h = await page(t, archive('files.example', [1,2], ''), shared);
+  await unlockPair(h);
+  Object.defineProperty(h.popups[0], 'closed', {value:true});
+  await wait(720);
+  const newer = protect(shared, 'https://files.example/file/id/Studio.Session.part2.rar', {owner:'newer'});
+  h.click(h.action('Resume 1'));
+  await tick();
+  assert.equal(h.action('Resume 1'), undefined);
+  assert.equal(h.requests.length, 2);
+  assert.deepEqual(shared.data.get(ledgerKey).find(entry => entry.key === newer.key), newer);
+});
+
+test('resuming a multi-file source skips sent URLs even if another source returned the same file', async t => {
+  const h = await page(t, archive('files.example', [2,1], ''), localStorageFixture());
+  h.key('KeyJ');
+  h.click(h.action('Download 2'));
+  await wait(170);
+  const files = [1,2].map(n => ({download:'https://direct.example/' + n}));
+  h.respond(h.requests[0], JSON.stringify(files));
+  await tick();
+  h.respond(h.requests[1], JSON.stringify(files[0]));
+  await tick();
+  const first = h.popups[0];
+  assert.equal(first.document.querySelector('iframe').src, files[0].download);
+  Object.defineProperty(first, 'closed', {value:true});
+  await wait(720);
+  assert.equal(h.shared.data.get(ledgerKey).length, 1);
+  h.click(h.action('Resume 1'));
+  await wait(175);
+  assert.deepEqual([...h.popups[1].document.querySelectorAll('iframe')].map(frame => frame.src), [files[1].download]);
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.shared.data.get(ledgerKey).length, 2);
+});
+
+test('changing the archive during results navigation cancels dispatch and hides an incomplete shortcut', async t => {
+  const h = await page(t, archive('files.example', [1,2], ''), localStorageFixture());
+  const nav = resultsNavigation(h);
+  await unlockPair(h);
+  h.d.querySelector('main a').remove();
+  nav.commit();
+  await wait(90);
+  assert.deepEqual(nav.revoked, [nav.url]);
+  assert.equal(nav.popup.document.querySelector('iframe,a'), null);
+  assert.deepEqual(h.shared.data.get(ledgerKey), []);
+  assert.equal(h.action('Resume 1'), undefined);
+  assert.equal(h.action('Resume 2'), undefined);
+  assert.match(h.get('.bundle').textContent, /Missing 1/);
+});
 
 test('Clear History after reload clears both destinations for page links only, preserving active requests and settings', async t => {
   const shared = localStorageFixture();
