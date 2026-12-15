@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.5.1
+// @version      7.6.0
 // @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '7.5.1';
+  const CORE_VERSION = '7.6.0';
   const RD_API_BASE = 'https://api.real-debrid.com/rest/1.0';
   const RD_OAUTH_BASE = 'https://api.real-debrid.com/oauth/v2';
   const RD_PUBLIC_CLIENT_ID = 'X245A4XAIBGVM';
@@ -757,6 +757,7 @@
 
   const LEDGER_KEY = 'rdJd.recent.v1';
   const RECENT_MS = 30 * 60_000;
+  const BUSY_MS = REQUEST_TIMEOUT + 10_000;
   const groups = new Map();
   const controlsByButton = new WeakMap();
   const owners = new WeakMap();
@@ -854,7 +855,7 @@
         values.set(group.key, previous.get(group.key));
       } else if (state !== 'failed' && state !== 'release') {
         values.set(group.key, { key: group.key, owner, state,
-          until: Date.now() + RECENT_MS, busyUntil: Date.now() + REQUEST_TIMEOUT + 10_000 });
+          until: Date.now() + RECENT_MS, busyUntil: Date.now() + BUSY_MS });
       }
     }
     const entries = Array.from(values.values());
@@ -864,10 +865,10 @@
     syncRecent();
   }
 
-  function record(group, action, result) {
+  function record(group, action) {
     const key = action + group.url;
     activity.delete(key);
-    activity.set(key, { group, action, result, time: Date.now() });
+    activity.set(key, { group, action, time: Date.now() });
     if (activity.size > 100) {
       const oldest = activity.keys().next().value;
       const removed = activity.get(oldest);
@@ -923,6 +924,7 @@
     }
     const prior = jdState(batch[0]);
     const resend = single && ['unknown', 'accepted'].includes(prior);
+    const reviewed = resend ? recent : null;
     if (resend && !window.confirm(prior === 'unknown'
         ? 'Delivery is uncertain. Check JDownloader first. Send again anyway?'
         : 'JDownloader already accepted this link. Send it again?')) return;
@@ -936,7 +938,7 @@
     }
     refreshPanel();
     try {
-      if (canShare && !await reserve(batch, false, claim, resend ? prior : '')) {
+      if (canShare && !await reserve(batch, false, claim, reviewed)) {
         notify('Another tab has handled a selected link. Review its status.');
         return;
       }
@@ -960,7 +962,7 @@
       }
       for (const group of batch) {
         group.jd = result;
-        record(group, 'JD', result);
+        record(group, 'JD');
       }
       finishClaim(claim, result);
     } catch {
@@ -1129,13 +1131,18 @@
     return local ? group.localKey : group.key;
   }
 
-  async function reserve(batch, local, claim, allowRepeat = '') {
+  function sameResult(entry, reviewed) {
+    return entry.state !== 'sending' && entry.state === reviewed?.state && entry.owner === reviewed.owner;
+  }
+
+  async function reserve(batch, local, claim, reviewed) {
     if (!canShare) return true;
     await Promise.all(batch.map(g => g.ready));
     const entries = batch.map(group => ({ key: claimKey(group, local) })).filter(entry => entry.key);
     if (!entries.length) return true;
     const previous = readRecent();
-    if (entries.some(({ key }) => previous.has(key) && previous.get(key).state !== allowRepeat)) {
+    // Only repeat the specific results the user reviewed, never a newer or active claim.
+    if (entries.some(({ key }) => previous.has(key) && !sameResult(previous.get(key), reviewed?.get(key)))) {
       syncRecent();
       return false;
     }
@@ -1157,6 +1164,28 @@
     }
   }
 
+  // A local batch may spend several request timeouts unlocking files in sequence.
+  // Renew only reservations we still own. A closed tab stops renewing automatically.
+  function keepBatchActive(claim) {
+    return window.setInterval(() => {
+      try {
+        const values = readRecent();
+        const now = Date.now();
+        let changed = false;
+        for (const { key } of claim.entries) {
+          const entry = values.get(key);
+          if (entry?.owner !== claim.owner || entry.state !== 'sending') continue;
+          entry.busyUntil = now + BUSY_MS;
+          entry.until = now + RECENT_MS;
+          changed = true;
+        }
+        if (changed) GM_setValue(LEDGER_KEY, [...values.values()]);
+      } catch {
+        notify('Could not refresh duplicate protection in other tabs.', undefined, true);
+      }
+    }, BUSY_MS / 2);
+  }
+
   function openResults(group) {
     const popup = window.open('', '_blank');
     if (!popup) return notify('Allow popups and try opening the results again.', undefined, true);
@@ -1169,16 +1198,18 @@
     }
   }
 
-  async function downloadLocally(batch, { single = null, hidden = new Set() } = {}) {
+  async function downloadLocally(batch, { single = null, hidden = new Set(), reviewed = null } = {}) {
     const matches = g => single ? currentPair(single) : present(g, hidden.has(g.url));
     if (!batch.length || batch.some(g => !matches(g) || localState(g) === 'unlocking')) {
       return notify('A link changed or is already being unlocked. Review the list.');
     }
     const first = batch[0];
     if (single && first.files && first.identity === currentOAuthGeneration()) return openResults(first);
-    const repeat = single && !eligible(first, true);
-    if (repeat && !window.confirm('This file was already requested or delivery is uncertain. Download again?')) return;
-    if (!single && batch.some(g => !eligible(g, true))) return notify('Review the updated local selection.');
+    if (single && !eligible(first, true)) {
+      reviewed = recent;
+      if (!window.confirm('This file was already requested or delivery is uncertain. Download again?')) return;
+    }
+    if (!reviewed && batch.some(g => !eligible(g, true))) return notify('Review the updated local selection.');
     const popup = window.open('', '_blank');
     if (!popup) return notify('Allow popups on this site to download the files.', undefined, true);
     preparePopup(popup);
@@ -1189,6 +1220,7 @@
     const previousState = new Map(batch.map(group => [group, group.rd]));
     const startedAs = currentOAuthGeneration();
     const claim = {};
+    let renewal;
     let identity;
     let requested = new Set();
     let error;
@@ -1198,9 +1230,10 @@
     }
     refreshPanel();
     try {
-      if (canShare && !await reserve(batch, true, claim, repeat ? recent.get(first.localKey)?.state : '')) {
+      if (canShare && !await reserve(batch, true, claim, reviewed)) {
         throw new RequestError('Already requested in a different tab.');
       }
+      if (claim.entries && batch.length > 1) renewal = keepBatchActive(claim);
       assertCurrentOAuthOperation(startedAs);
       for (const [i, group] of batch.entries()) {
         if (popup.closed || !matches(group)) throw new RequestError('Download cancelled or link changed.');
@@ -1239,11 +1272,15 @@
           /cancelled|another|different tab/i.test(reason.message) ? 'Download cancelled or already requested.' :
             'Real-Debrid could not unlock this link. Check the connection or retry.', true);
     } finally {
+      if (renewal !== undefined) window.clearInterval(renewal);
       const done = new Set(completed);
       const rejected = new Set(failed);
       for (const group of batch) {
-        group.rd = done.has(group) ? 'unlocked' : rejected.has(group) || error ? 'failed' : previousState.get(group);
-        record(group, 'RD', group.rd);
+        const previous = previousState.get(group);
+        if (done.has(group)) group.rd = 'unlocked';
+        else if (reviewed && previous) group.rd = previous;
+        else group.rd = rejected.has(group) || error ? 'failed' : previous;
+        record(group, 'RD');
       }
       finishClaim(claim, 'accepted', [...requested]);
       finishClaim(claim, 'release', batch.filter(g => !requested.has(g)));
@@ -1684,15 +1721,94 @@
     row('Keyboard shortcuts', 'Option/Alt + Shift + J opens page links. Option/Alt + Shift + S opens selection. Esc closes.');
   }
 
+  function historyEntry(group, local) {
+    const action = local ? 'RD' : 'JD';
+    const key = claimKey(group, local);
+    const result = local ? localState(group) : jdState(group);
+    return { group, action, key, result, time: activity.get(action + group.url)?.time,
+      busy: result === 'unlocking' || result === 'sending', shared: recent.get(key) };
+  }
+
+  function resetHistory(entries, all) {
+    const scope = all ? 'Clear History for this page across both destinations?' : resetLabel(entries[0]) + '?';
+    const caution = entries.some(entry => entry.result === 'unknown')
+      ? 'Some requests have an uncertain outcome. Check for duplicates before retrying.\n\n' : '';
+    if (!window.confirm(caution + scope + '\n\nThis removes saved results on this page and shared duplicate protection ' +
+        'for these links. Active requests and downloaded files are kept.')) return;
+
+    // Re-read after confirmation so a different tab's new request cannot be erased.
+    try {
+      const current = canShare ? readRecent() : new Map();
+      const before = current.size;
+      for (const entry of entries) {
+        const latest = current.get(entry.key);
+        if (lastPage !== location.href || historyEntry(entry.group, entry.action === 'RD').busy ||
+            (latest && !sameResult(latest, entry.shared))) {
+          syncRecent();
+          return notify('A request changed. Review History and try again.');
+        }
+        current.delete(entry.key);
+      }
+      if (current.size !== before) GM_setValue(LEDGER_KEY, [...current.values()]);
+    } catch {
+      return notify('Could not reset duplicate protection. Please try again.', undefined, true);
+    }
+    for (const { group, action } of entries) {
+      activity.delete(action + group.url);
+      if (action === 'RD') {
+        group.files = null;
+        group.identity = undefined;
+        group.rd = '';
+      } else group.jd = '';
+      if (panel.local === (action === 'RD')) {
+        panel.chosen.delete(group.url);
+        panel.hidden.delete(group.url);
+      }
+      updateGroup(group, false);
+      releaseGroup(group);
+    }
+    if (canShare) syncRecent();
+    else refreshPanel();
+    notify(all ? 'History cleared for this page.' : 'Reset complete. You can select this link again.');
+  }
+
+  function resetLabel({ group, action }) {
+    return 'Reset ' + (action === 'RD' ? 'local download' : 'JDownloader') +
+      ' for ' + describeLink(group) + ' on ' + new URL(group.url).hostname;
+  }
+
+  function resetButton(entry) {
+    const button = command('Reset', () => resetHistory([entry], false));
+    button.setAttribute('aria-label', resetLabel(entry));
+    return button;
+  }
+
   function historyView(body) {
-    if (!activity.size) body.append(element('p', 'blank', 'No activity on this page yet.'));
-    for (const { group, action, result, time } of [...activity.values()].reverse()) {
+    const entries = [...activity.values()].reverse().map(({ group, action }) => historyEntry(group, action === 'RD'))
+      .filter(entry => entry.result);
+    // The in-memory log may be empty after a reload, while these links are still protected.
+    for (const group of pageLinks()) {
+      for (const local of [true, false]) {
+        const entry = historyEntry(group, local);
+        if (entry.result && entry.time === undefined) entries.push(entry);
+      }
+    }
+    const finished = entries.filter(entry => !entry.busy);
+    const bar = element('div', 'bar');
+    const clear = command('Clear History', () => resetHistory(finished, true));
+    clear.disabled = !finished.length;
+    bar.append(element('span', 'sub', 'This page · Local downloads and JDownloader'), clear);
+    body.append(bar);
+    if (!entries.length) body.append(element('p', 'blank', 'No activity on this page yet.'));
+    for (const entry of entries) {
+      const { group, action, result, time, busy } = entry;
       const row = element('div', 'row');
       const label = action === 'JD' ? 'JDownloader' : 'Real-Debrid';
       const name = describeLink(group);
-      row.append(metadata(name, new Date(time).toLocaleTimeString() + ' · ' + label + ' · ' +
+      const when = time ? new Date(time).toLocaleTimeString() + ' · ' : '';
+      row.append(metadata(name, when + new URL(group.url).hostname + ' · ' + label + ' · ' +
         (result === 'unknown' ? 'delivery unknown' : result)));
-      if (present(group)) {
+      if (!busy && present(group)) {
         if (action === 'JD' && result === 'failed' && readyToSend(group)) {
           row.append(command('Retry', () => sendGroups([group], { retry: true, hidden: new Set([group.url]) })));
         }
@@ -1700,6 +1816,7 @@
           row.append(command(group.files ? 'Files' : 'Retry', () => runFromPanel(group, 'RD')));
         }
       }
+      if (!busy) row.append(resetButton(entry));
       body.append(row);
     }
   }
@@ -1791,6 +1908,22 @@
     return new Map(links.map(group => [group.url, 'auto']));
   }
 
+  function downloadAgain(bundle) {
+    const { host, name, links } = bundle;
+    const reviewed = recent;
+    const uncertain = links.some(g => localState(g) === 'unknown');
+    const caution = uncertain ? 'A previous request is uncertain. Check Downloads first.\n\n' : '';
+    if (!window.confirm(pathCaution([bundle]) + caution + 'Download all ' + links.length + ' parts of ' + name +
+        ' from ' + host + ' locally again?\n\nThis includes previously requested parts and may create duplicate files.')) return;
+    const current = organizeLinks(pageLinks(), true).find(b => b.host === host && b.key === bundle.key);
+    if (!current || current.warning || current.links.length !== links.length ||
+        current.links.some((g, i) => g !== links[i] || !present(g, false))) {
+      refreshPanel();
+      return notify('Archive links changed. Review the parts and try again.');
+    }
+    void downloadLocally(links, { reviewed });
+  }
+
   function renderBundles(body, bundles, selecting, selected) {
     const grouped = bundles.filter(b => b.key || (bundles.length > 1 && b.items.length > 1));
     if (!grouped.length) return;
@@ -1830,6 +1963,14 @@
         send.disabled = !available.length;
         send.setAttribute('aria-label', verb + available.length + ' from ' + host + (name ? ' for ' + name : ''));
         actions.append(send);
+        if (local && name && total > 1 && available.length < total &&
+            bundle.links.every(g => present(g, false) && localState(g) !== 'unlocking')) {
+          info.append(element('div', 'state', 'Download Again includes all ' + total + ' parts.'));
+          const again = command('Download Again', () => downloadAgain(bundle));
+          again.setAttribute('aria-label', 'Download Again · All ' + total + ' parts of ' + name + ' from ' + host);
+          if (available.length) actions.append(again);
+          else actions.replaceChildren(again);
+        }
       }
       line.append(info, actions);
       overview.append(line);
@@ -1907,6 +2048,10 @@
         box.disabled = !eligible(group, panel.local);
         label.append(box);
         row.append(label, meta);
+        if (box.disabled) {
+          const entry = historyEntry(group, panel.local);
+          if (!entry.busy) row.append(resetButton(entry));
+        }
       } else {
         const actions = element('div', 'actions');
         for (const action of ['RD', 'JD']) {
@@ -1965,7 +2110,7 @@
       panel.hint.textContent = 'Settings apply to this browser profile.';
       preferences(body);
     } else if (view === 'history') {
-      panel.hint.textContent = 'Latest actions on this page. Cleared on navigation.';
+      panel.hint.textContent = 'Reset makes a link available again. Downloads on disk are kept.';
       historyView(body);
     } else linksView(body, pageLinks());
     if (active >= 0) controls()[active]?.focus({ preventScroll: true });

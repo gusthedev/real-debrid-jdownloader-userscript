@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
-const { webcrypto } = require('node:crypto');
+const { createHash, webcrypto } = require('node:crypto');
 const source = readFileSync(join(__dirname, '..', 'real-debrid-jdownloader.user.js'), 'utf8');
 const sample = '<p><a href="https://files.example/item?t=opaque#part">North Pier.wav</a></p>';
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -15,7 +15,7 @@ const storage = () => ({
   listeners: []
 });
 
-async function page(t, markup = sample, shared = storage()) {
+async function page(t, markup = sample, shared = storage(), { crypto = webcrypto } = {}) {
   const dom = new JSDOM('<main>' + markup + '</main>', {
     url: 'https://page.example/library', runScripts: 'outside-only', pretendToBeVisual: true
   });
@@ -46,7 +46,7 @@ async function page(t, markup = sample, shared = storage()) {
   const key = (code, target = d.body) => clicks.get(w)({
     isTrusted:true, target, code, altKey:true, shiftKey:true, preventDefault(){}
   });
-  Object.defineProperty(w, 'crypto', { value:webcrypto });
+  Object.defineProperty(w, 'crypto', { value:crypto });
   Object.assign(w, {
     TextEncoder,
     RD_JD_CONFIG: { jdownloaderEndpoint: 'https://jd.example/add', excludedDomains: [] },
@@ -183,7 +183,7 @@ test('keyboard navigation, display preferences, diagnostics and focus return', a
   h.key('KeyJ');
   assert.equal(h.get('dialog').open, true);
   h.click(h.action('Settings'));
-  assert.match(h.get('section').textContent, /Shared core 7\.5\.1/);
+  assert.match(h.get('section').textContent, /Shared core 7\.6\.0/);
   const setMode = mode => {
     const select = h.get('section select');
     select.value = mode;
@@ -514,7 +514,9 @@ test('local is the default and a single mirror uses one tab, ordered files and z
   assert.match(new URLSearchParams(h.requests.at(-1).data).get('link'), /part2\.rar/);
   h.respond(h.requests.at(-1), JSON.stringify({ download:'https://direct.example/item2' }));
   await tick();
-  assert.equal(h.get('.bundle .primary').disabled, true);
+  assert.equal(h.get('.bundle').querySelector('.primary'), null, 'no ordinary download action for a completed set');
+  assert.equal(h.get('.bundle-actions').textContent, 'Download Again');
+  assert.equal(h.get('.bundle:last-child .primary').textContent, 'Download 3');
   await h.useJD();
   assert.equal(h.get('.bundle .primary').textContent, 'Send 3');
 });
@@ -576,4 +578,314 @@ test('the account cannot change during local reservation or while unlocking the 
   await tick();
   assert.equal(h.requests.length, 2);
   assert.equal(h.shared.data.get('rdJd.recent.v1').length, 0);
+});
+
+const ledgerKey = 'rdJd.recent.v1';
+function localStorageFixture(hosts = ['files.example']) {
+  const shared = storage();
+  shared.data.set('rdHosts', hosts);
+  shared.data.set('rdOauthAccessToken', 'local-test');
+  shared.data.set('rdOauthAccessTokenExpiresAt', Date.now() + 600000);
+  return shared;
+}
+
+function protect(shared, url, { local = true, state = 'accepted', owner = 'previous' } = {}) {
+  const key = createHash('sha256').update((local ? 'local:' : '') + url).digest('hex');
+  const entry = { key, state, owner, until: Date.now() + 600000, busyUntil: Date.now() + 30000 };
+  shared.data.set(ledgerKey, [...(shared.data.get(ledgerKey) || []).filter(e => e.key !== key), entry]);
+  return entry;
+}
+
+async function withHistory(t, markup, shared) {
+  const h = await page(t, markup, shared);
+  await wait(30); // Allow Web Crypto to match stored fingerprints.
+  h.key('KeyJ');
+  h.click(h.action('History'));
+  return h;
+}
+
+test('Clear History after reload clears both destinations for page links only, preserving active requests and settings', async t => {
+  const shared = localStorageFixture();
+  const url = 'https://files.example/item?t=opaque#part';
+  protect(shared, url);
+  protect(shared, url, { local: false, state: 'unknown' });
+  const active = protect(shared, 'https://files.example/live', { state: 'sending' });
+  const unrelated = protect(shared, url + '-other');
+  const h = await withHistory(t, sample.repeat(2) + '<a href="https://files.example/live">Active</a>', shared);
+  const stored = structuredClone(shared.data);
+  assert.equal(h.root.querySelectorAll('.row').length, 3);
+  assert.equal(h.root.querySelectorAll('[aria-label^="Reset "]').length, 2);
+  const confirm = h.w.confirm;
+  h.w.confirm = () => false;
+  h.click(h.action('Clear History'));
+  assert.deepEqual(shared.data, stored);
+  h.w.confirm = confirm;
+  h.click(h.action('Clear History'));
+  assert.match(h.prompts.at(-1), /uncertain/i);
+  stored.set(ledgerKey, [active, unrelated]);
+  assert.deepEqual(shared.data, stored);
+  assert.equal(h.action('Clear History').disabled, true);
+  assert.match(h.get('.row').textContent, /Active.*unlocking/);
+  assert.equal(h.rd().textContent, 'Download');
+  assert.equal(h.jd().textContent, 'Send to JD');
+  assert.equal(h.requests.length + h.popups.length, 0);
+});
+
+test('Reset restores one part in Select links, keeping the other parts, mirror and destination protected', async t => {
+  const shared = localStorageFixture(['files.example', 'other.example']);
+  const part = 'https://files.example/file/id/Studio.Session.part1.rar';
+  protect(shared, part);
+  const keep = [
+    protect(shared, part, { local: false }),
+    protect(shared, part.replace('part1', 'part2')),
+    protect(shared, part.replace('files.', 'other.'))
+  ];
+  const markup = ['files.example', 'other.example'].map(host => archive(host, [1,2], '')).join('');
+  const h = await withHistory(t, markup, shared);
+  h.click(h.action('Select links'));
+  const reset = h.get('.row [aria-label^="Reset local"]');
+  assert.equal(h.get('.row input').disabled, true);
+  reset.click();
+  assert.equal(h.prompts.length, 0, 'synthetic clicks cannot reset');
+  h.click(reset);
+  assert.match(h.prompts[0], /local download.*part1\.rar.*files\.example/i);
+  assert.deepEqual(shared.data.get(ledgerKey), keep);
+  assert.deepEqual([...h.root.querySelectorAll('.row input')].map(box => [box.checked, box.disabled]),
+    [[false,false], [false,true], [false,true], [false,false]]);
+  assert.equal(h.get('.bundle .primary').textContent, 'Download 1');
+  assert.equal(h.jd().textContent, '✓ Accepted');
+  h.click(h.action('History'));
+  h.click(h.get('[aria-label^="Reset JDownloader"]'));
+  assert.equal(h.jd().textContent, 'Send to JD');
+  assert.deepEqual(shared.data.get(ledgerKey), keep.slice(1));
+  assert.equal(h.requests.length, 0);
+});
+
+test('History clears in-page file results and releases a batch immediately without deleting unrelated records', async t => {
+  const shared = localStorageFixture();
+  const other = protect(shared, 'https://files.example/other');
+  const h = await page(t, archive('files.example', [1,2], ''), shared);
+  h.key('KeyJ');
+  h.click(h.get('.bundle .primary'));
+  await wait(165);
+  h.click(h.action('History'));
+  assert.equal(h.action('Clear History').disabled, true);
+  assert.equal(h.action('Reset'), undefined);
+  h.respond(h.requests[0], JSON.stringify({download:'https://direct.example/first'}));
+  await tick();
+  h.requests[1].onload({status:404, responseText:'{"error":"unavailable"}'});
+  await tick();
+  assert.ok(h.action('Files'));
+  assert.ok(h.action('Retry'));
+  h.click(h.action('Clear History'));
+  assert.equal(h.action('Files'), undefined);
+  assert.equal(h.action('Retry'), undefined);
+  assert.equal(h.action('Clear History').disabled, true);
+  assert.equal(h.rd().textContent, 'Download');
+  assert.deepEqual(shared.data.get(ledgerKey), [other]);
+  h.click(h.action('Quick actions'));
+  assert.equal(h.get('.bundle .primary').textContent, 'Download 2');
+  assert.equal(h.requests.length, 2);
+});
+
+test('History refuses stale confirmations and failed storage writes without losing results', async t => {
+  const shared = storage();
+  const h = await page(t, sample, shared);
+  h.click(h.jd());
+  await wait(165);
+  h.respond(h.requests[0]);
+  await tick();
+  h.key('KeyJ');
+  h.click(h.action('History'));
+  const save = h.w.GM_setValue;
+  h.w.GM_setValue = () => { throw new Error('storage failed'); };
+  h.click(h.action('Reset'));
+  assert.match(h.get('.inline').textContent, /could not reset/i);
+  assert.equal(h.jd().textContent, '✓ Accepted');
+  assert.ok(h.action('Reset'));
+  h.w.GM_setValue = save;
+  h.w.confirm = () => {
+    protect(shared, 'https://files.example/item?t=opaque#part', { local:false, owner:'newer' });
+    return true;
+  };
+  h.click(h.action('Clear History'));
+  assert.match(h.get('.inline').textContent, /request changed/i);
+  assert.equal(shared.data.get(ledgerKey)[0].owner, 'newer');
+  assert.equal(h.jd().textContent, '✓ Accepted');
+});
+
+test('Reset works without Web Crypto and skips a pending request for the other destination', async t => {
+  const h = await page(t, sample, storage(), { crypto: null });
+  h.click(h.jd());
+  h.respond(h.requests[0]);
+  await tick();
+  h.click(h.rd());
+  h.key('KeyJ');
+  h.click(h.action('History'));
+  h.click(h.action('Clear History'));
+  assert.equal(h.jd().textContent, 'Send to JD');
+  assert.equal(h.rd().disabled, true);
+  assert.equal(h.shared.data.has(ledgerKey), false);
+  assert.equal(h.action('Clear History').disabled, true);
+  assert.equal(h.popups.length, 1);
+});
+
+test('Download Again repeats all 14 parts of one mirror in order, including the requested part, with one confirmation', async t => {
+  const hosts = ['one.example', 'two.example'];
+  const shared = localStorageFixture(hosts);
+  const urls = host => Array.from({ length:14 }, (_, i) =>
+    'https://' + host + '/file/id-' + i + '/Archive.part' + String(i+1).padStart(2, '0') +
+    '.rar' + (host === hosts[0] ? '.html' : '') + '?sig=a%2Fb&n=' + i + '#x');
+  const first = urls(hosts[0]);
+  protect(shared, first[0]);
+  const other = protect(shared, first[0], { local: false });
+  const markup = [...first.toReversed(), ...urls(hosts[1]), first[1]].map(url => '<a href="' + url + '">' + url + '</a>').join('');
+  const h = await withHistory(t, markup, shared);
+  h.click(h.action('Quick actions'));
+  assert.equal(h.get('.bundle .primary').textContent, 'Download 13');
+  assert.match(h.get('.bundle').textContent, /Download Again includes all 14 parts/);
+  assert.doesNotMatch(h.get('.bundle:last-child').textContent, /Download Again/);
+  const before = structuredClone(shared.data);
+  const confirm = h.w.confirm;
+  h.w.confirm = () => false;
+  h.click(h.action('Download Again'));
+  assert.deepEqual(shared.data, before);
+  assert.equal(h.popups.length, 0);
+  h.w.confirm = confirm;
+  // Shorten only the spacing between synthetic browser downloads.
+  const timeout = h.w.setTimeout.bind(h.w);
+  h.w.setTimeout = (fn, ms) => timeout(fn, ms === 650 ? 0 : ms);
+  h.click(h.action('Download Again'));
+  assert.equal(h.prompts.length, 1);
+  assert.match(h.prompts[0], /different folders.*\n\nDownload all 14 parts.*one\.example.*locally/i);
+  assert.doesNotMatch(h.prompts[0], /sig=|id-|two\.example/);
+  assert.equal(h.popups.length, 1);
+  assert.equal(h.action('Download Again'), undefined, 'cannot repeat while in flight');
+  await wait(175);
+  for (const [i, url] of first.entries()) {
+    const request = h.requests[i];
+    assert.equal(new URL(request.url).pathname, '/rest/1.0/unrestrict/link');
+    assert.equal(new URLSearchParams(request.data).get('link'), url);
+    h.respond(request, JSON.stringify({download: 'https://direct.example/' + i}));
+    await tick();
+  }
+  for (let i = 0; i < 100 && !h.action('Download Again'); i++) await wait(20);
+  assert.equal(h.requests.length, 14);
+  assert.equal(h.popups.length, 1);
+  assert.deepEqual([...h.popups[0].document.querySelectorAll('iframe')].map(x => x.src),
+    first.map((_, i) => 'https://direct.example/' + i));
+  assert.deepEqual(shared.data.get(ledgerKey).find(e => e.key === other.key), other);
+  assert.equal(shared.data.get(ledgerKey).length, 15);
+  assert.ok(h.action('Download Again'), 'all parts already requested can be repeated together');
+  assert.doesNotMatch(JSON.stringify([...shared.data]), /sig=|direct\.example/);
+  await h.useJD();
+  assert.equal(h.action('Download Again'), undefined);
+  assert.equal(h.get('.bundle .primary').textContent, 'Send 13');
+});
+
+test('Download Again stays off for gaps, hidden, repeated and active parts, and detects a link change during review', async t => {
+  const shared = localStorageFixture();
+  const make = (name, parts) => archive('files.example', parts, '', name);
+  const url = name => 'https://files.example/file/id/' + name + '.part1.rar';
+  for (const name of ['Gaps','Hidden','Repeated','Busy','Ready']) protect(shared, url(name));
+  protect(shared, url('Busy').replace('part1', 'part2'), { state:'sending' });
+  const markup = make('Gaps',[1,3]) + make('Hidden',[1]) + '<div hidden>' + make('Hidden',[2]) + '</div>' +
+    make('Repeated',[1,2]) + archive('files.example',[2], '?v=2','Repeated') +
+    make('Busy',[1,2]) + make('Ready',[1,2]);
+  const h = await withHistory(t, markup, shared);
+  h.click(h.action('Quick actions'));
+  assert.deepEqual([...h.root.querySelectorAll('.bundle')].map(row => /Download Again/.test(row.textContent)),
+    [false,false,false,false,true]);
+  h.w.confirm = () => {
+    h.d.querySelector('[href$="Ready.part2.rar"]').hidden = true;
+    return true;
+  };
+  h.click(h.action('Download Again'));
+  assert.match(h.get('.inline').textContent, /links changed/);
+  assert.equal(h.popups.length + h.requests.length, 0);
+});
+
+test('Download Again cannot override a newer result from another tab while reviewing an uncertain download', async t => {
+  const shared = localStorageFixture();
+  const url = 'https://files.example/file/id/Studio.Session.part1.rar';
+  protect(shared, url, {state:'unknown'});
+  const h = await withHistory(t, archive('files.example',[1,2],''), shared);
+  h.click(h.action('Quick actions'));
+  h.w.confirm = message => {
+    assert.match(message, /uncertain/i);
+    protect(shared, url, {state:'unknown', owner:'another'});
+    return true;
+  };
+  h.click(h.action('Download Again'));
+  await wait(160);
+  assert.equal(h.requests.length, 0);
+  assert.equal(shared.data.get(ledgerKey).length, 1);
+  assert.equal(shared.data.get(ledgerKey)[0].owner, 'another');
+});
+
+test('Download Again preserves previous protection on blocked popups, interrupted unlocks and failed parts', async t => {
+  const shared = localStorageFixture();
+  const original = protect(shared, 'https://files.example/file/id/Studio.Session.part1.rar');
+  const h = await withHistory(t, archive('files.example',[1,2],''), shared);
+  h.click(h.action('Quick actions'));
+  const open = h.w.open;
+  h.w.open = () => null;
+  h.click(h.action('Download Again'));
+  assert.deepEqual(shared.data.get(ledgerKey), [original]);
+  h.w.open = open;
+  h.click(h.action('Download Again'));
+  await wait(165);
+  Object.defineProperty(h.popups[0], 'closed', {value:true});
+  h.respond(h.requests[0], JSON.stringify({download:'https://direct.example/first'}));
+  await tick();
+  assert.deepEqual(shared.data.get(ledgerKey), [original]);
+  h.click(h.action('Download Again'));
+  await wait(165);
+  h.requests[1].onload({status:404, responseText:'{"error":"unavailable"}'});
+  await tick();
+  h.respond(h.requests[2], JSON.stringify({download:'https://direct.example/second'}));
+  await tick();
+  assert.deepEqual(shared.data.get(ledgerKey).find(e => e.key === original.key), original);
+  assert.equal(h.popups[1].document.querySelectorAll('iframe').length, 1);
+});
+
+test('a long local batch renews only its own active reservations and clears the timer on exit', async t => {
+  const shared = localStorageFixture();
+  const links = archive('files.example', [1,2], '');
+  const a = await page(t, links, shared);
+  const b = await page(t, links, shared);
+  let renew;
+  a.w.setInterval = (callback, ms) => {
+    assert.ok(ms > 0 && ms < 30000);
+    renew = callback;
+    return 123;
+  };
+  a.w.clearInterval = token => {
+    assert.equal(token, 123);
+    renew = null;
+  };
+  a.key('KeyJ');
+  a.click(a.get('.bundle .primary'));
+  await wait(170);
+  const now = Date.now();
+  const before = shared.data.get(ledgerKey)[0].busyUntil;
+  const other = protect(shared, 'https://files.example/file/id/Studio.Session.part2.rar', {owner:'other'});
+  a.w.Date.now = () => now + 15000;
+  renew();
+  assert.ok(shared.data.get(ledgerKey)[0].busyUntil > before);
+  assert.deepEqual(shared.data.get(ledgerKey)[1], other);
+  b.w.Date.now = () => now + 31000;
+  b.w.dispatchEvent(new b.w.Event('pageshow'));
+  b.key('KeyJ');
+  assert.equal(b.action('Download Again'), undefined);
+  b.click(b.action('History'));
+  assert.match(b.get('section').textContent, /unlocking/);
+  b.click(b.action('Clear History'));
+  assert.equal(shared.data.get(ledgerKey).length, 1);
+  assert.equal(shared.data.get(ledgerKey)[0].state, 'sending');
+  Object.defineProperty(a.popups[0], 'closed', {value:true});
+  a.respond(a.requests[0], JSON.stringify({download:'https://direct.example/1'}));
+  await tick();
+  assert.equal(renew, null);
+  assert.deepEqual(shared.data.get(ledgerKey), []);
 });
