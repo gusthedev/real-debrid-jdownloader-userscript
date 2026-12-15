@@ -106,6 +106,41 @@ test('copied rows, detached controls, moves, and unsupported substitutions recon
   assert.equal(d.querySelector(controls), null);
 });
 
+test('YouTube destinations have no inline or batch actions even when advertised as supported', async t => {
+  const shared = storage();
+  shared.data.set('rdHosts', ['youtube.com', 'music.youtube.com', 'youtu.be', 'youtube-nocookie.com', 'files.example']);
+  const urls = [
+    'https://youtube.com/watch?v=example', 'https://www.YouTube.com./shorts/example',
+    'https://music.youtube.com/watch?v=example', 'https://m.youtube.com/live/example',
+    'https://youtu.be/example?t=2', 'https://www.youtube-nocookie.com/embed/example'
+  ];
+  const other = 'https://youtube.com.files.example/file?ref=youtu.be#youtube.com';
+  const h = await page(t, [...urls, other].map(url => '<p><a href="' + url + '">Video</a></p>').join(''), shared);
+  assert.equal(h.d.querySelectorAll(controls).length, 1);
+  assert.equal(h.d.querySelector(controls).previousElementSibling.href, other);
+  assert.equal(h.get('.dock').textContent, '1 link');
+  h.key('KeyS');
+  assert.equal(h.get('footer .primary').textContent, 'Download 1 locally');
+  await h.useJD();
+  assert.equal(h.get('footer .primary').textContent, 'Send 1 to JDownloader');
+  assert.equal(h.requests.length, 0);
+});
+
+test('changing an existing link to YouTube removes stale controls and keeps the video link usable', async t => {
+  const shared = storage();
+  shared.data.set('rdHosts', ['files.example', 'youtube.com']);
+  const h = await page(t, sample, shared);
+  const link = h.d.querySelector('a');
+  link.href = 'https://www.youtube.com/watch?v=example';
+  await wait(200);
+  assert.equal(h.d.querySelector(controls), null);
+  assert.equal(h.get('.dock').hidden, true);
+  assert.equal(link.href, 'https://www.youtube.com/watch?v=example');
+  link.href = 'https://files.example/again';
+  await wait(200);
+  assert.equal(h.d.querySelectorAll(controls + ' button').length, 2);
+});
+
 test('inline send coordinates with repeated links and other tabs, retaining only URL digests', async t => {
   const shared = storage();
   const a = await page(t, sample.repeat(2), shared);
@@ -183,7 +218,7 @@ test('keyboard navigation, display preferences, diagnostics and focus return', a
   h.key('KeyJ');
   assert.equal(h.get('dialog').open, true);
   h.click(h.action('Settings'));
-  assert.match(h.get('section').textContent, /Shared core 7\.6\.1/);
+  assert.match(h.get('section').textContent, /Shared core 7\.6\.2/);
   const setMode = mode => {
     const select = h.get('section select');
     select.value = mode;
