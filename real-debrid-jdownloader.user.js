@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.6.0
+// @version      7.6.1
 // @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '7.6.0';
+  const CORE_VERSION = '7.6.1';
   const RD_API_BASE = 'https://api.real-debrid.com/rest/1.0';
   const RD_OAUTH_BASE = 'https://api.real-debrid.com/oauth/v2';
   const RD_PUBLIC_CLIENT_ID = 'X245A4XAIBGVM';
@@ -1011,8 +1011,11 @@
     return [...files.values()];
   }
 
-  async function resolveFiles(group, popup, identity) {
+  async function resolveFiles(group, popup, identity, reuse = false) {
     if (identity !== undefined) assertCurrentOAuthOperation(identity);
+    if (reuse && group.files && group.identity === currentOAuthGeneration()) {
+      return { files: group.files, generation: group.identity };
+    }
     const { response, generation } = await requestRealDebrid(RD_API_BASE + '/unrestrict/link', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
@@ -1072,7 +1075,31 @@
     return { doc, actions, start, status };
   }
 
-  function showMultipleDownloads(popup, files, { auto = false, failures = [], identity = currentOAuthGeneration() } = {}) {
+  // Safari can close a script-opened about:blank tab as soon as its first
+  // attachment starts. Commit a real document before dispatching any frames.
+  // Keep credentials and unlocked links out of the blob.
+  async function prepareResultsDocument(popup) {
+    const html = '<!doctype html><meta charset="utf-8"><title>Real-Debrid downloads</title><body>Preparing downloads…';
+    const url = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+    try {
+      popup.location.replace(url);
+      for (let i = 0; i < 100; i++) {
+        if (popup.closed) throw new RequestError('Download cancelled.');
+        if (popup.document.URL === url && popup.document.body) return;
+        await delay(50);
+      }
+      throw new RequestError('The results tab did not load.');
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  async function showMultipleDownloads(popup, files, {
+    auto = false, sent = new Set(), failures = [], identity = currentOAuthGeneration(), valid = () => true
+  } = {}) {
+    if (files.length > 1 && typeof URL.createObjectURL === 'function') await prepareResultsDocument(popup);
+    assertCurrentOAuthOperation(identity);
+    if (popup.closed || !valid()) throw new RequestError('Download cancelled or link changed.');
     const view = downloadPage(popup, files, files.length + ' unlocked ' + (files.length === 1 ? 'file' : 'files'), failures);
     const { doc, actions, start, status } = view;
     let running = false;
@@ -1085,7 +1112,6 @@
       running = true;
       cancelled = false;
       start.textContent = 'Stop remaining requests';
-      let sent = 0;
       for (const { file, state } of actions) {
         if (popup.closed || cancelled || identity !== currentOAuthGeneration()) break;
         if (state.textContent) continue;
@@ -1095,18 +1121,18 @@
         frame.hidden = true;
         frame.referrerPolicy = 'no-referrer';
         frame.setAttribute('sandbox', 'allow-downloads');
-        frame.title = 'Local download ' + (sent + 1);
+        frame.title = 'Local download ' + (sent.size + 1);
         frame.src = file.url;
         doc.body.appendChild(frame);
+        sent.add(file.url);
         state.textContent = 'Requested in browser';
-        status.textContent = 'Requesting ' + (++sent) + ' of ' + files.length + '…';
-        if (sent < files.length) await delay(650);
+        status.textContent = 'Requesting ' + sent.size + ' of ' + files.length + '…';
+        if (sent.size < files.length) await delay(650);
       }
       running = false;
       start.hidden = true;
-      status.textContent = (sent === files.length ? 'Requests sent.' : 'Remaining requests stopped.') +
+      status.textContent = (sent.size === files.length ? 'Requests sent.' : 'Requests stopped. Return to Page links to continue.') +
         ' Check your browser’s Downloads. If a file was blocked, use its link below.';
-      return new Set(actions.slice(0, sent).map(({ file }) => file.url));
     };
     start.addEventListener('click', event => {
       if (event.isTrusted !== false) void run().catch(() => {
@@ -1186,24 +1212,36 @@
     }, BUSY_MS / 2);
   }
 
-  function openResults(group) {
+  async function openResults(group) {
     const popup = window.open('', '_blank');
     if (!popup) return notify('Allow popups and try opening the results again.', undefined, true);
     preparePopup(popup);
     try {
-      showMultipleDownloads(popup, group.files);
+      await showMultipleDownloads(popup, group.files, { identity: group.identity });
     } catch {
       popup.close();
       notify('The browser blocked the file list. Try reopening it from this link.', undefined, true);
     }
   }
 
-  async function downloadLocally(batch, { single = null, hidden = new Set(), reviewed = null } = {}) {
+  // A stopped Download Again restores the previous claim. Only that exact
+  // result can be resumed, never a newer request made in another tab.
+  function canResume(group) {
+    const entry = recent.get(group.localKey);
+    return group.rd === 'paused' && group.files && group.identity === currentOAuthGeneration() &&
+      (!entry || sameResult(entry, group.pausedPrevious));
+  }
+
+  async function downloadLocally(batch, { single = null, hidden = new Set(), reviewed = null, resume = false } = {}) {
     const matches = g => single ? currentPair(single) : present(g, hidden.has(g.url));
     if (!batch.length || batch.some(g => !matches(g) || localState(g) === 'unlocking')) {
       return notify('A link changed or is already being unlocked. Review the list.');
     }
     const first = batch[0];
+    if (resume) {
+      if (!batch.every(canResume)) return notify('The paused downloads changed. Review the list.');
+      reviewed = new Map(batch.map(g => [g.localKey, g.pausedPrevious]));
+    }
     if (single && first.files && first.identity === currentOAuthGeneration()) return openResults(first);
     if (single && !eligible(first, true)) {
       reviewed = recent;
@@ -1215,14 +1253,15 @@
     preparePopup(popup);
     const files = new Map();
     const failures = [];
-    const completed = [];
+    const completed = new Map();
     const failed = [];
     const previousState = new Map(batch.map(group => [group, group.rd]));
     const startedAs = currentOAuthGeneration();
     const claim = {};
     let renewal;
     let identity;
-    let requested = new Set();
+    const sent = new Set();
+    const requested = new Set();
     let error;
     for (const g of batch) {
       g.rd = 'unlocking';
@@ -1239,12 +1278,13 @@
         if (popup.closed || !matches(group)) throw new RequestError('Download cancelled or link changed.');
         if (batch.length > 1) preparePopup(popup, 'Unlocking file ' + (i + 1) + ' of ' + batch.length + '…');
         try {
-          const resolved = await resolveFiles(group, popup, identity);
+          const reuse = (resume || !reviewed) && previousState.get(group) === 'paused';
+          const resolved = await resolveFiles(group, popup, identity, reuse);
           identity = resolved.generation;
           if (!matches(group) || popup.closed) throw new RequestError('Download cancelled or link changed.');
           group.files = resolved.files;
           group.identity = identity;
-          completed.push(group);
+          completed.set(group, resolved.files);
           for (const file of resolved.files) files.set(file.url, file);
         } catch (reason) {
           if (single || popup.closed || /cancelled|account changed/i.test(reason.message) ||
@@ -1254,36 +1294,53 @@
         }
       }
       if (identity !== undefined) assertCurrentOAuthOperation(identity);
-      if (popup.closed || completed.some(group => !matches(group))) throw new RequestError('Download cancelled or link changed.');
+      const valid = () => [...completed.keys()].every(matches);
+      if (popup.closed || !valid()) throw new RequestError('Download cancelled or link changed.');
       if (single && files.size === 1) {
         popup.location.href = [...files.keys()][0];
         first.files = null;
         requested.add(first);
       } else {
-        const sent = await showMultipleDownloads(popup, [...files.values()], { auto: !single, failures, identity });
-        if (sent) requested = new Set(completed.filter(g => g.files?.every(file => sent.has(file.url))));
+        await showMultipleDownloads(popup, [...files.values()], {
+          auto: !single, sent, failures, identity, valid
+        });
       }
       if (failures.length) notify(failures.length + ' could not be unlocked. Retry them from History.', undefined, true);
     } catch (reason) {
       error = reason;
       try { popup.close(); } catch { /* Nothing to close. */ }
       notify('Real-Debrid could not unlock this link.\n\n' + reason.message,
-        completed.length ? 'Batch interrupted. Open Files for the links already unlocked.' :
+        completed.size ? 'Download interrupted. Return to Page links to continue.' :
           /cancelled|another|different tab/i.test(reason.message) ? 'Download cancelled or already requested.' :
             'Real-Debrid could not unlock this link. Check the connection or retry.', true);
     } finally {
       if (renewal !== undefined) window.clearInterval(renewal);
-      const done = new Set(completed);
       const rejected = new Set(failed);
+      const generation = currentOAuthGeneration();
+      let paused = 0;
       for (const group of batch) {
         const previous = previousState.get(group);
-        if (done.has(group)) group.rd = 'unlocked';
-        else if (reviewed && previous) group.rd = previous;
+        const resolved = completed.get(group);
+        if (resolved) {
+          group.rd = 'unlocked';
+          const remaining = resolved.filter(file => !sent.has(file.url));
+          if (!remaining.length) requested.add(group);
+          if (group.identity !== generation || (!single && !group.files)) {
+            group.files = null;
+            group.rd = '';
+          } else if (!single && remaining.length) {
+            group.files = remaining;
+            group.rd = 'paused';
+            group.pausedPrevious = claim.previous?.get(group.localKey);
+            paused++;
+          }
+        } else if ((reviewed && previous) || previous === 'paused') group.rd = previous;
         else group.rd = rejected.has(group) || error ? 'failed' : previous;
         record(group, 'RD');
       }
       finishClaim(claim, 'accepted', [...requested]);
       finishClaim(claim, 'release', batch.filter(g => !requested.has(g)));
+      if (paused) notify('Batch paused. Continue the remaining downloads from Page links.');
       for (const group of batch) {
         updateGroup(group, false);
         releaseGroup(group);
@@ -1953,22 +2010,25 @@
       choose.setAttribute('aria-label', 'Select only ' + host + (name ? ' ' + name : ''));
       actions.append(choose);
       if (!warning) {
-        const verb = local ? 'Download ' : 'Send ';
-        const send = command(available.length ? verb + available.length : 'Skipped', () => {
-          if (!window.confirm(pathCaution([bundle]) + verb + available.length + ' visible, available links from ' + host +
+        const paused = local ? bundle.links.filter(g => canResume(g) && present(g, false)) : [];
+        const resume = paused.length > 0;
+        const batch = resume ? paused : available;
+        const verb = resume ? 'Resume ' : local ? 'Download ' : 'Send ';
+        const send = command(batch.length ? verb + batch.length : 'Skipped', () => {
+          if (!window.confirm(pathCaution([bundle]) + verb + batch.length + ' visible, available links from ' + host +
             (name ? ' for ' + name : '') + (local ? ' locally via Real-Debrid?' : ' to JDownloader?'))) return;
-          if (local) void downloadLocally(available);
-          else void sendGroups(available);
+          if (local) void downloadLocally(batch, { resume });
+          else void sendGroups(batch);
         }, 'primary');
-        send.disabled = !available.length;
-        send.setAttribute('aria-label', verb + available.length + ' from ' + host + (name ? ' for ' + name : ''));
+        send.disabled = !batch.length;
+        send.setAttribute('aria-label', verb + batch.length + ' from ' + host + (name ? ' for ' + name : ''));
         actions.append(send);
         if (local && name && total > 1 && available.length < total &&
             bundle.links.every(g => present(g, false) && localState(g) !== 'unlocking')) {
           info.append(element('div', 'state', 'Download Again includes all ' + total + ' parts.'));
           const again = command('Download Again', () => downloadAgain(bundle));
           again.setAttribute('aria-label', 'Download Again · All ' + total + ' parts of ' + name + ' from ' + host);
-          if (available.length) actions.append(again);
+          if (batch.length) actions.append(again);
           else actions.replaceChildren(again);
         }
       }
