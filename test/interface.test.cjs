@@ -218,7 +218,7 @@ test('keyboard navigation, display preferences, diagnostics and focus return', a
   h.key('KeyJ');
   assert.equal(h.get('dialog').open, true);
   h.click(h.action('Settings'));
-  assert.match(h.get('section').textContent, /Shared core 7\.6\.2/);
+  assert.match(h.get('section').textContent, /Shared core 7\.6\.3/);
   const setMode = mode => {
     const select = h.get('section select');
     select.value = mode;
@@ -695,6 +695,43 @@ test('Safari batch waits for the new document, revokes its URL and dispatches bo
   assert.equal(h.shared.data.get(ledgerKey).filter(entry => entry.state === 'accepted').length, 2);
   assert.doesNotMatch(h.d.documentElement.outerHTML, /direct\.example/);
   assert.doesNotMatch(JSON.stringify([...h.shared.data]), /direct\.example/);
+});
+
+test('changing a source URL between local download requests stops the batch and protects only the sent part', async t => {
+  const h = await page(t, archive('files.example', [1,2], ''), localStorageFixture());
+  const [first, second] = h.d.querySelectorAll('main a');
+  const original = second.href;
+  // Hold only the gap between dispatches so the edit cannot race a timer.
+  const timeout = h.w.setTimeout.bind(h.w);
+  let next;
+  h.w.setTimeout = (fn, ms, ...args) => {
+    if (ms === 650) { next = fn; return; }
+    return timeout(fn, ms, ...args);
+  };
+  await unlockPair(h);
+  const doc = h.popups[0].document;
+  const dispatched = () => [...doc.querySelectorAll('iframe')].map(frame => frame.src);
+  assert.deepEqual(dispatched(), ['https://direct.example/1?sig=abc#part']);
+
+  second.href += '?signature=changed';
+  next();
+  await tick();
+
+  assert.deepEqual(dispatched(), ['https://direct.example/1?sig=abc#part']);
+  assert.match(doc.querySelector('[role="status"]').textContent, /source link changed/i);
+  assert.deepEqual([...doc.querySelectorAll('a[href]')].map(link => link.href), dispatched());
+  assert.equal(h.requests.length, 2, 'the replacement URL was never unlocked');
+  assert.deepEqual(h.shared.data.get(ledgerKey).map(({key, state}) => ({key, state})), [
+    {key: createHash('sha256').update('local:' + first.href).digest('hex'), state: 'accepted'}
+  ]);
+  assert.equal(h.action('Resume 1'), undefined, 'the replacement cannot resume the old file');
+  second.href = original;
+  await tick();
+  h.click(h.action('Resume 1'));
+  await wait(175);
+  assert.equal(h.requests.length, 2);
+  assert.deepEqual([...h.popups[1].document.querySelectorAll('iframe')].map(frame => frame.src),
+    ['https://direct.example/2?sig=abc#part']);
 });
 
 test('closing the results tab before navigation releases all claims and offers Resume', async t => {
