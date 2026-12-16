@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.6.2
+// @version      7.6.3
 // @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '7.6.2';
+  const CORE_VERSION = '7.6.3';
   const RD_API_BASE = 'https://api.real-debrid.com/rest/1.0';
   const RD_OAUTH_BASE = 'https://api.real-debrid.com/oauth/v2';
   const RD_PUBLIC_CLIENT_ID = 'X245A4XAIBGVM';
@@ -1061,7 +1061,7 @@
       state.style.cssText = 'display:block;font-size:13px;margin-top:4px';
       row.append(state);
       list.appendChild(row);
-      actions.push({ file, state });
+      actions.push({ file, link, state });
     }
     for (const name of failures) {
       const item = doc.createElement('li');
@@ -1099,7 +1099,7 @@
   }
 
   async function showMultipleDownloads(popup, files, {
-    auto = false, sent = new Set(), failures = [], identity = currentOAuthGeneration(), valid = () => true
+    auto = false, sent = new Set(), failures = [], identity = currentOAuthGeneration(), valid
   } = {}) {
     if (files.length > 1 && typeof URL.createObjectURL === 'function') await prepareResultsDocument(popup);
     assertCurrentOAuthOperation(identity);
@@ -1119,6 +1119,16 @@
       for (const { file, state } of actions) {
         if (popup.closed || cancelled || identity !== currentOAuthGeneration()) break;
         if (state.textContent) continue;
+        // The source page can change during the delay or before a manual start.
+        if (!valid()) {
+          running = false;
+          start.hidden = true;
+          for (const action of actions) {
+            if (!sent.has(action.file.url)) action.link.removeAttribute('href');
+          }
+          status.textContent = 'A source link changed. Remaining requests stopped. Review Page links before continuing.';
+          return;
+        }
         // A separate frame keeps the results tab and manual links available even
         // when the browser declines a download or a host returns a preview.
         const frame = doc.createElement('iframe');
@@ -1221,7 +1231,7 @@
     if (!popup) return notify('Allow popups and try opening the results again.', undefined, true);
     preparePopup(popup);
     try {
-      await showMultipleDownloads(popup, group.files, { identity: group.identity });
+      await showMultipleDownloads(popup, group.files, { identity: group.identity, valid: () => present(group) });
     } catch {
       popup.close();
       notify('The browser blocked the file list. Try reopening it from this link.', undefined, true);
