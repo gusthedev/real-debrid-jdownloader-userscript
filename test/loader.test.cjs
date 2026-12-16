@@ -14,7 +14,11 @@ const FIVE_MINUTES = 5 * 60 * 1000;
 const STORAGE = {
   source: 'rdJdLoader.sharedCore.source.v1',
   etag: 'rdJdLoader.sharedCore.etag.v1',
-  lastAttempt: 'rdJdLoader.sharedCore.lastAttempt.v1'
+  lastAttempt: 'rdJdLoader.sharedCore.lastAttempt.v1',
+  lease: 'rdJdLoader.sharedCore.lease.v1',
+  status: 'rdJdLoader.sharedCore.status.v1',
+  started: 'rdJdLoader.sharedCore.started.v1',
+  backup: 'rdJdLoader.sharedCore.backup.v1'
 };
 
 function core(version = '7.2.1') {
@@ -28,26 +32,37 @@ globalThis.__coreRuns = [...(globalThis.__coreRuns || []), '${version}'];
 globalThis.__configSeen = globalThis.RD_JD_CONFIG;`;
 }
 
-function runLoader(storageValues = {}) {
-  const storage = new Map(Object.entries(storageValues));
+function runLoader(storageValues = {}, { timers, time = NOW, listeners = [] } = {}) {
+  const storage = storageValues instanceof Map ? storageValues : new Map(Object.entries(storageValues));
   const requests = [];
   const menus = new Map();
   const alerts = [];
   let syntaxChecks = 0;
   const context = {
     Function: function (source) { syntaxChecks++; return new Function(source); },
-    Date: class extends Date { static now() { return NOW; } },
+    Date: class extends Date { static now() { return time; } },
     console: { error() {}, info() {}, warn() {} },
-    window: { alert: message => alerts.push(String(message)) },
+    window: {
+      alert: message => alerts.push(String(message)),
+      setTimeout(callback, delay) {
+        assert.equal(delay, 100);
+        if (timers) timers.push(callback);
+        else callback();
+      }
+    },
     GM_getValue: (key, fallback) => storage.has(key) ? storage.get(key) : fallback,
-    GM_setValue: (key, value) => storage.set(key, value),
+    GM_setValue(key, value) {
+      storage.set(key, value);
+      listeners.filter(l => l.key === key && l.context !== context).forEach(l => l.callback(key, null, value, true));
+    },
+    GM_addValueChangeListener: (key, callback) => listeners.push({ context, key, callback }),
     GM_deleteValue: key => storage.delete(key),
     GM_registerMenuCommand: (label, callback) => menus.set(label, callback),
     GM_xmlhttpRequest: request => requests.push(request)
   };
   vm.runInNewContext(loaderSource, context, { filename: 'loader.user.js' });
   return {
-    alerts, context, requests, storage, syntaxChecks: () => syntaxChecks,
+    alerts, context, requests, storage, syntaxChecks: () => syntaxChecks, advance: ms => { time += ms; },
     checkManually: () => menus.get('Check for shared-core updates now')(),
     runs: () => Array.from(context.__coreRuns || [])
   };
@@ -285,4 +300,178 @@ test('loader grants every privileged API required by the shared core', () => {
   const loaderGrants = new Set(grants(loaderSource));
   for (const grant of grants(coreSource)) assert.ok(loaderGrants.has(grant), `loader must grant ${grant}`);
   assert.ok(loaderGrants.has('GM_addValueChangeListener'));
+});
+
+test('a burst of due tabs shares one check, with no timer or new core injection on warm hits', () => {
+  const timers = [];
+  const storage = new Map([[STORAGE.source, core()], [STORAGE.lastAttempt, NOW - HOUR]]);
+  const tabs = Array.from({ length: 12 }, () => runLoader(storage, { timers }));
+  assert.equal(timers.length, 1);
+  tabs[1].checkManually();
+  assert.match(tabs[1].alerts[0], /already running/);
+  timers.shift()();
+  assert.equal(tabs.flatMap(t => t.requests).length, 1);
+  respond(tabs[0].requests[0], core('7.3.0'));
+  for (const tab of tabs) assert.deepEqual(tab.runs(), ['7.2.1']);
+  assert.deepEqual(runLoader(storage, { timers }).runs(), ['7.3.0']);
+  assert.equal(timers.length, 0);
+  assert.equal(storage.has(STORAGE.lease), false);
+});
+
+test('simultaneous first installs start once in each tab from one successful response', () => {
+  const storage = new Map();
+  const options = { timers: [], listeners: [] };
+  const first = runLoader(storage, options);
+  const second = runLoader(storage, options);
+  options.timers.shift()();
+  const third = runLoader(storage, options);
+  respond(first.requests[0], core());
+  assert.equal(second.requests.length + third.requests.length, 0);
+  for (const tab of [first, second, third]) assert.deepEqual(tab.runs(), ['7.2.1']);
+  first.checkManually();
+  options.timers.shift()();
+  respond(first.requests[1], core('7.3.0'));
+  for (const tab of [first, second, third]) assert.deepEqual(tab.runs(), ['7.2.1']);
+});
+
+test('competing claims and an intervening successful check are rechecked before dispatch', () => {
+  const timers = [];
+  const a = runLoader({}, { timers });
+  a.storage.delete(STORAGE.lease); // Second tab has not seen the other write yet.
+  const b = runLoader(a.storage, { timers });
+  timers.shift()();
+  assert.equal(a.requests.length, 0);
+  assert.equal(a.storage.has(STORAGE.lastAttempt), false);
+  timers.shift()();
+  assert.equal(b.requests.length, 1);
+  const c = runLoader({}, { timers });
+  c.storage.set(STORAGE.lastAttempt, NOW);
+  timers.shift()();
+  assert.equal(c.requests.length, 0);
+  assert.equal(c.storage.has(STORAGE.lease), false);
+});
+
+test('a closed tab cannot strand the reservation or overwrite a later owner', () => {
+  const timers = [];
+  const abandoned = runLoader({}, { timers });
+  const a = runLoader(abandoned.storage, { time: NOW + 21_000 });
+  assert.equal(a.requests.length, 1);
+  timers.shift()();
+  assert.equal(abandoned.requests.length, 0);
+  const b = runLoader(a.storage, { time: NOW + 21_000 + FIVE_MINUTES });
+  assert.equal(b.requests.length, 1);
+  const lease = b.storage.get(STORAGE.lease);
+  a.advance(FIVE_MINUTES);
+  a.requests[0].ontimeout();
+  assert.equal(b.storage.get(STORAGE.lease), lease);
+  respond(b.requests[0], core('7.3.0'));
+  respond(a.requests[0], core());
+  assert.equal(b.storage.get(STORAGE.source), core('7.3.0'));
+  assert.equal(b.storage.get(STORAGE.status).available, '7.3.0');
+  assert.deepEqual(a.runs(), []);
+});
+
+test('an outdated response cannot undo a cache replacement made during a request', () => {
+  const h = runLoader({ [STORAGE.source]: core() });
+  h.storage.set(STORAGE.source, core('7.4.0'));
+  h.storage.set(STORAGE.etag, '"later"');
+  respond(h.requests[0], core('7.3.0'));
+  assert.equal(h.storage.get(STORAGE.source), core('7.4.0'));
+  assert.equal(h.storage.get(STORAGE.etag), '"later"');
+  assert.equal(h.storage.has(STORAGE.lease), false);
+  assert.equal(h.storage.has(STORAGE.status), false);
+});
+
+test('check time changes only on validated 200 and cached 304, including manual checks', () => {
+  const h = runLoader({ [STORAGE.source]: core() });
+  const status = h.context.RD_JD_LOADER.getStatus;
+  assert.equal(status().lastSuccess, undefined);
+  h.advance(500);
+  respond(h.requests[0], core('7.3.0'));
+  assert.equal(status().lastSuccess, NOW + 500);
+  assert.equal(status().available, '7.3.0');
+  h.advance(1000);
+  h.checkManually();
+  h.requests[1].ontimeout();
+  h.checkManually();
+  respond(h.requests[2], 'invalid');
+  assert.equal(status().lastSuccess, NOW + 500);
+  assert.equal(status().available, '7.3.0');
+  h.checkManually();
+  h.requests[3].onload({ status: 304 });
+  assert.equal(status().lastSuccess, NOW + 1500);
+  assert.equal(status().available, '7.3.0');
+});
+
+test('startup failure restores the last started release across multiple pending updates, without double injection', () => {
+  const first = runLoader({ [STORAGE.source]: core() });
+  respond(first.requests[0], core('7.3.0'));
+  first.checkManually();
+  const broken = core('7.4.0') + '\nthrow new Error("partially started");';
+  respond(first.requests[1], broken);
+  const failed = runLoader(first.storage);
+  assert.deepEqual(failed.runs(), ['7.4.0']);
+  assert.equal(first.storage.get(STORAGE.source), core());
+  assert.equal(first.storage.has(STORAGE.etag), false);
+  assert.equal(first.storage.has(STORAGE.backup), false);
+  assert.equal(first.storage.get(STORAGE.status).failedVersion, '7.4.0');
+  assert.equal(first.storage.get(STORAGE.status).available, '7.2.1');
+  assert.deepEqual(failed.alerts, []);
+  const next = runLoader(first.storage, { time: NOW + HOUR });
+  assert.deepEqual(next.runs(), ['7.2.1']);
+  assertRequest(next.requests[0]);
+  respond(next.requests[0], broken);
+  assert.equal(first.storage.get(STORAGE.source), core());
+  assert.equal(first.storage.get(STORAGE.status).lastSuccess, NOW);
+  next.checkManually();
+  respond(next.requests[1], core('7.4.1'));
+  assert.equal(first.storage.get(STORAGE.status).failedVersion, undefined);
+  assert.deepEqual(runLoader(first.storage, { time: NOW + HOUR }).runs(), ['7.4.1']);
+});
+
+test('after successful startup the next backup advances, while skipped pages cannot promote a build', () => {
+  const first = runLoader({ [STORAGE.source]: core() });
+  respond(first.requests[0], core('7.3.0'));
+  const good = runLoader(first.storage);
+  good.checkManually();
+  respond(good.requests[0], core('7.4.0') + '\nfalse;');
+  const skipped = runLoader(first.storage);
+  assert.equal(skipped.storage.has(STORAGE.started), false);
+  skipped.checkManually();
+  respond(skipped.requests[0], core('7.5.0') + '\nthrow Error();');
+  runLoader(first.storage);
+  assert.equal(first.storage.get(STORAGE.source), core('7.3.0'));
+});
+
+test('invalid cached code falls back immediately, but a corrupt backup is never executed', () => {
+  const h = runLoader({ [STORAGE.source]: 'broken', [STORAGE.backup]: core(), [STORAGE.etag]: '"bad"' });
+  assert.deepEqual(h.runs(), ['7.2.1']);
+  assert.equal(h.storage.get(STORAGE.source), core());
+  assertRequest(h.requests[0]);
+  const empty = runLoader({ [STORAGE.source]: 'broken', [STORAGE.backup]: 'also broken' });
+  assert.deepEqual(empty.runs(), []);
+  assert.equal(empty.storage.has(STORAGE.source), false);
+  assert.equal(empty.storage.has(STORAGE.backup), false);
+  assertRequest(empty.requests[0]);
+});
+
+test('no-backup startup failure permits a clean five-minute retry without a permanent block', () => {
+  const h = runLoader();
+  respond(h.requests[0], core() + '\nthrow Error();');
+  assert.equal(h.storage.has(STORAGE.source), false);
+  assert.equal(h.storage.has(STORAGE.etag), false);
+  assert.equal(runLoader(h.storage, { time: NOW + FIVE_MINUTES - 1 }).requests.length, 0);
+  const retry = runLoader(h.storage, { time: NOW + FIVE_MINUTES });
+  respond(retry.requests[0], core());
+  assert.deepEqual(retry.runs(), ['7.2.1']);
+});
+
+test('a one-page exception in an already started version does not downgrade every tab', () => {
+  const h = runLoader({
+    [STORAGE.source]: core() + '\nthrow Error();',
+    [STORAGE.started]: '7.2.1', [STORAGE.backup]: core('7.2.0'), [STORAGE.lastAttempt]: NOW
+  });
+  assert.equal(h.storage.get(STORAGE.started), '7.2.1');
+  assert.equal(h.storage.has(STORAGE.status), false);
+  assert.equal(h.requests.length, 0);
 });

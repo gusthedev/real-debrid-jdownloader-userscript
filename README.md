@@ -2,7 +2,7 @@
 
 This repository contains the shared, endpoint-free core for a Tampermonkey userscript that adds Real-Debrid and JDownloader buttons beside supported host links. JDownloader success is shown only after its configured endpoint returns HTTP 2xx and the Flash interface reports `success`.
 
-## Downloading with shared core 7.6.3
+## Downloading with shared core 7.7.0
 
 **Download** unlocks the link with Real-Debrid and opens it locally. **Send to JD** sends the original supported URL to JDownloader. Each destination tracks its own results. A JDownloader send never prevents a local download.
 
@@ -43,15 +43,21 @@ Reset and Clear History keep active requests, downloaded files, settings and acc
 5. Save the loader and disable older copies of the full userscript.
 6. From Tampermonkey's menu for the loader, run **Connect or reconnect Real-Debrid (OAuth)** once in each browser.
 
-The loader periodically checks this repository for an updated core and keeps a last-known-good cached copy for offline or GitHub-outage fallback. This makes the GitHub repository a trusted code source; review repository changes and protect the GitHub account with strong authentication.
+**Upgrading a private loader from 1.1.4** requires one local edit per installation. Set its `@version` to **1.2.0** and replace the code from `// Resolve main through the Contents API` through the end with the matching section of the [example loader](real-debrid-jdownloader-loader.example.user.js). Keep your existing endpoint, `@connect` host and `excludedDomains`. Save and reload. There are no new grants. An automatic core update cannot replace the private loader.
 
-Loader **1.1.4** fetches the current `main` core through GitHub's Contents API with raw media and requires a valid semantic `@version` in its userscript header. It retains the hourly update interval (five-minute retries without a cached core), avoids validating the warm cache twice on a scheduled check and releases the update guard on cancellation. **Check for shared-core updates now** revalidates the stored ETag. Reload after a changed core is saved. The new UI works with the existing 1.1.3 grants.
+Older loaders need `// @grant GM_addValueChangeListener` (added in 1.1.3) for live updates between tabs, and `// @connect api.github.com` (since 1.1.2) for core updates. Without the value listener the downloader still works, but idle tabs need a reload to pick up changes. Reload older tabs after upgrading.
 
-When upgrading an existing local loader, preserve your private endpoint, endpoint `@connect` hostname, and `excludedDomains`. Loader **1.1.3** adds `// @grant GM_addValueChangeListener`, which shared core **7.3.0** needs for live supported-host synchronization. Add this grant to your existing local loader (or apply the example loader update while retaining your private configuration), save, and reload all open pages. If upgrading from a pre-1.1.2 loader, also change the GitHub `@connect` entry from `raw.githubusercontent.com` to `api.github.com` along with the loader code. Updating the shared core alone cannot grant permissions to your locally installed loader.
+## Automatic updates and recovery
 
-Without the new grant, the core remains usable and logs an upgrade instruction, but idle tabs cannot receive host-cache updates or repair concurrent writes through storage events. Tabs running older core versions must also be reloaded to participate.
+Loader **1.2.0** starts the cached core immediately. The first eligible page load after **one hour** checks `main` through GitHub's Contents API. Without a cached core, the retry interval is five minutes. Idle tabs never poll. **Check for shared-core updates now** bypasses the interval and revalidates the stored ETag. The repository is a trusted source of executable code. Review changes and protect the GitHub account with strong authentication.
+
+- Tabs in one installation share a short reservation and recheck it after 100 ms before requesting an update. The reservation expires after 20 seconds if a tab disappears. Coordination is best effort because Tampermonkey storage can propagate late. Separate browsers and profiles check independently.
+- **Settings** shows the active version in this tab, the available version cached for the next page load, and the local time of the last successful check. Only a validated download or a 304 with a usable cache advances that time. A new version never replaces a running tab's controls or interrupts its downloads.
+- The loader validates metadata, semantic version and syntax before saving. It retains one previously started core. If an untried release throws during startup, the loader restores that copy for the next page load and skips the failed version until another release is available. Reload the affected page to resume. Running two cores on a partially initialized page could duplicate controls. A first install has no backup. A host discovery outage or a later download failure does not trigger rollback.
 
 ## Stored values
+
+The loader uses `rdJdLoader.sharedCore.*.v1` in Tampermonkey storage for the source, one backup, ETag, startup version, last attempt, update reservation and check status. The status contains only version information and a timestamp.
 
 The current hostname's display mode is stored under `rdJd.display.<hostname>`. On pages with Web Crypto, `rdJd.recent.v1` stores destination-specific SHA-256 fingerprints, operation IDs, timing and states. It contains no URLs, filenames, server addresses, or tokens. Pending actions become uncertain after 30 seconds without a result or renewal. Multi-link local batches renew their protection every 15 seconds while running. Finished entries are capped at 500, expire after 30 minutes and are pruned on use. In-page results can remain for the current page.
 

@@ -6,6 +6,7 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { createHash, webcrypto } = require('node:crypto');
 const source = readFileSync(join(__dirname, '..', 'real-debrid-jdownloader.user.js'), 'utf8');
+const loader = readFileSync(join(__dirname, '..', 'real-debrid-jdownloader-loader.example.user.js'), 'utf8');
 const sample = '<p><a href="https://files.example/item?t=opaque#part">North Pier.wav</a></p>';
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -15,7 +16,7 @@ const storage = () => ({
   listeners: []
 });
 
-async function page(t, markup = sample, shared = storage(), { crypto = webcrypto } = {}) {
+async function page(t, markup = sample, shared = storage(), { crypto = webcrypto, script = source } = {}) {
   const dom = new JSDOM('<main>' + markup + '</main>', {
     url: 'https://page.example/library', runScripts: 'outside-only', pretendToBeVisual: true
   });
@@ -73,7 +74,7 @@ async function page(t, markup = sample, shared = storage(), { crypto = webcrypto
     w.close();
     assert.deepEqual(errors, []);
   });
-  w.eval(source);
+  w.eval(script);
   await tick();
   const get = s => root.querySelector(s);
   const action = text => [...root.querySelectorAll('button')].find(b => b.textContent === text);
@@ -210,6 +211,66 @@ test('timeouts are uncertain, rejected requests are retryable, and failures neve
   assert.equal(h.requests.length, 2);
 });
 
+test('loader and core show pending, checked and rolled-back builds live in Settings across tabs', async t => {
+  const shared = storage();
+  const prefix = 'rdJdLoader.sharedCore.';
+  shared.data.set(prefix + 'source.v1', source);
+  shared.data.set(prefix + 'lastAttempt.v1', Date.now());
+  const a = await page(t, sample, shared, { script: loader });
+  const b = await page(t, sample, shared, { script: loader });
+  for (const tab of [a, b]) {
+    tab.key('KeyJ');
+    tab.click(tab.action('Settings'));
+    assert.match(tab.get('section').textContent, /Available version unknown/);
+    assert.match(tab.get('section').textContent, /Last successful check pending/);
+    assert.equal(tab.requests.length, 0);
+  }
+  assert.equal(shared.data.get(prefix + 'started.v1'), '7.7.0');
+  // Trigger the hourly check in a third page. No live repository or network.
+  shared.data.set(prefix + 'lastAttempt.v1', 0);
+  const c = await page(t, sample, shared, { script: loader });
+  await wait(150);
+  assert.equal(c.requests.length, 1);
+  assert.match(c.requests[0].url, /^https:\/\/api\.github\.com\//);
+  c.key('KeyJ');
+  c.click(c.action('Settings'));
+  const broken = source.replaceAll('7.7.0', '7.7.1').replace('  startObserver();', '  throw Error("observer failure");');
+  c.respond(c.requests[0], broken);
+  for (const tab of [a, b, c]) {
+    const text = tab.get('section').textContent;
+    assert.match(text, /Active version 7\.7\.0/);
+    assert.match(text, /Available version 7\.7\.1 · Reload to use it/);
+    assert.ok(text.includes('Last successful check ' + new Date(shared.data.get(prefix + 'status.v1').lastSuccess).toLocaleString()));
+    assert.equal(tab.d.querySelectorAll(controls).length, 1);
+  }
+  const failed = await page(t, sample, shared, { script: loader });
+  assert.equal(failed.d.querySelectorAll(controls).length, 0);
+  assert.equal(shared.data.get(prefix + 'source.v1'), source);
+  assert.match(a.get('section').textContent, /Rolled back after 7\.7\.1 failed to start/);
+  assert.doesNotMatch(a.get('section').textContent, /Reload to use it/);
+  const next = await page(t, sample, shared, { script: loader });
+  assert.equal(next.d.querySelectorAll(controls).length, 1);
+  assert.equal(next.requests.length, 0);
+});
+
+test('excluded pages and a host discovery outage do not reject an update', async t => {
+  const shared = storage();
+  shared.data.clear();
+  shared.data.set('rdJdLoader.sharedCore.source.v1', source);
+  shared.data.set('rdJdLoader.sharedCore.lastAttempt.v1', Date.now());
+  const excluded = await page(t, sample, shared, { script: loader.replace("['example.com']", "['page.example']") });
+  assert.equal(excluded.root, undefined);
+  assert.equal(shared.data.has('rdJdLoader.sharedCore.started.v1'), false);
+  const h = await page(t, sample, shared, { script: loader });
+  assert.equal(h.requests.length, 1);
+  assert.match(h.requests[0].url, /hosts\/domains/);
+  h.requests[0].onerror({});
+  await tick();
+  assert.equal(shared.data.get('rdJdLoader.sharedCore.source.v1'), source);
+  assert.equal(shared.data.get('rdJdLoader.sharedCore.started.v1'), '7.7.0');
+  assert.equal(shared.data.has('rdJdLoader.sharedCore.status.v1'), false);
+});
+
 test('keyboard navigation, display preferences, diagnostics and focus return', async t => {
   const h = await page(t);
   h.key('KeyJ', h.d.createElement('input'));
@@ -218,7 +279,8 @@ test('keyboard navigation, display preferences, diagnostics and focus return', a
   h.key('KeyJ');
   assert.equal(h.get('dialog').open, true);
   h.click(h.action('Settings'));
-  assert.match(h.get('section').textContent, /Shared core 7\.6\.3/);
+  assert.match(h.get('section').textContent, /Shared core · Active version 7\.7\.0/);
+  assert.match(h.get('section').textContent, /local loader to 1\.2\.0/);
   const setMode = mode => {
     const select = h.get('section select');
     select.value = mode;
