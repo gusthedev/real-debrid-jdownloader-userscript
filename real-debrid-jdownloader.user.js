@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.6.3
+// @version      7.7.0
 // @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,8 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '7.6.3';
+  const CORE_VERSION = '7.7.0';
+  const loader = globalThis.RD_JD_LOADER;
   const RD_API_BASE = 'https://api.real-debrid.com/rest/1.0';
   const RD_OAUTH_BASE = 'https://api.real-debrid.com/oauth/v2';
   const RD_PUBLIC_CLIENT_ID = 'X245A4XAIBGVM';
@@ -67,7 +68,7 @@
     });
   } catch (error) {
     console.error('[RD + JD] Invalid loader configuration.', error);
-    return;
+    return false;
   }
 
   const STORAGE = Object.freeze({
@@ -108,7 +109,7 @@
   const pageHostname = normalizeHostname(location.hostname);
   const excludedDomains = [...PUBLIC_BLACKLIST, ...config.excludedDomains];
   if (window.top !== window.self || excludedDomains.some(domain => isDomainOrSubdomain(pageHostname, domain))) {
-    return;
+    return false;
   }
 
   let supportedDomains = new Set();
@@ -1658,6 +1659,7 @@
     footer,.bar{background:var(--soft)}
     footer small{flex:1 1 170px}
     .row .meta{flex:1 1 135px;overflow-wrap:anywhere;min-width:0}
+    .meta>.sub{display:block}
     .title{font-weight:600;letter-spacing:-.15px;display:block;unicode-bidi:plaintext}
     .actions{gap:0;margin-left:auto}
     .actions button{display:inline-flex;align-items:center;gap:6px}
@@ -1768,6 +1770,7 @@
       line.append(metadata(name, info));
       if (action) line.append(action);
       body.append(line);
+      return line.firstChild;
     };
     row('Real-Debrid', describeOAuthStatus(), command('Connect', connectFromMenu));
     row('JDownloader', panel.jdReport || 'Not tested this visit', command('Test connection', async () => {
@@ -1786,9 +1789,19 @@
       }
     }));
     row('Supported hosts', describeHostCache(), command('Refresh', refreshHosts));
-    row('Shared core ' + CORE_VERSION,
+    const status = loader?.getStatus?.();
+    const updates = row('Shared core · Active version ' + CORE_VERSION,
       (typeof GM_addValueChangeListener === 'function' ? 'Live host sync on' : 'Live sync unavailable. Update your loader.') +
       (canShare ? ' · Temporary duplicate checks on' : ' · Duplicate checks in this tab only'));
+    const detail = text => updates.append(element('span', 'sub', text));
+    if (status) {
+      const pending = status.available && status.available !== CORE_VERSION;
+      detail('Available version ' + (status.available || 'unknown') + (pending ? ' · Reload to use it' : ''));
+      detail('Last successful check ' + (status.lastSuccess ? new Date(status.lastSuccess).toLocaleString() : 'pending'));
+      if (status.failedVersion) detail('Rolled back after ' + status.failedVersion + ' failed to start.');
+    } else {
+      detail('Update your local loader to 1.2.0 or later to see available updates and check times.');
+    }
     row('Keyboard shortcuts', 'Option/Alt + Shift + J opens page links. Option/Alt + Shift + S opens selection. Esc closes.');
   }
 
@@ -2308,6 +2321,9 @@
     });
     window.addEventListener('popstate', refreshPanel);
     window.addEventListener('hashchange', refreshPanel);
+    loader?.onStatusChange?.(() => {
+      if (dialog.open && panel.view === 'settings') refreshPanel();
+    });
     if (typeof GM_addValueChangeListener === 'function') {
       GM_addValueChangeListener(STORAGE.oauthGeneration, () => {
         for (const group of groups.values()) {
@@ -2376,23 +2392,17 @@
     GM_registerMenuCommand('Show status and test JDownloader endpoint', showConnectionStatus);
   }
 
-  async function initialize() {
-    registerMenuCommands();
-    if (!document.body) return;
-    try {
-      // Keep observing through discovery outages so a later refresh can recover.
-      if (hasPanel) {
-        try { installPanel(); } catch {
-          console.warn('[RD + JD] Panel unavailable. Using inline controls.');
-        }
-      }
-      startObserver();
-      startSupportedHostsSync();
-      await loadSupportedHosts();
-    } catch (error) {
-      console.error('[RD + JD] Initialization failed.', error);
+  // Report synchronous startup failures to the loader. A skipped page or a
+  // transient supported-host outage says nothing about the new build.
+  registerMenuCommands();
+  if (!document.body) return false;
+  if (hasPanel) {
+    try { installPanel(); } catch {
+      console.warn('[RD + JD] Panel unavailable. Using inline controls.');
     }
   }
-
-  void initialize();
+  startObserver();
+  startSupportedHostsSync();
+  loadSupportedHosts().catch(error => console.error('[RD + JD] Initialization failed.', error));
+  return true;
 })();
