@@ -5,7 +5,7 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const loaderSource = fs.readFileSync(
-  path.join(__dirname, '..', 'real-debrid-jdownloader-loader.example.user.js'), 'utf8'
+  path.join(__dirname, '..', 'real-debrid-jdownloader-loader.user.js'), 'utf8'
 );
 const SHARED_SCRIPT_URL = 'https://api.github.com/repos/gusthedev/real-debrid-jdownloader-userscript/contents/real-debrid-jdownloader.user.js?ref=main';
 const NOW = 1_800_000_000_000;
@@ -32,13 +32,21 @@ globalThis.__coreRuns = [...(globalThis.__coreRuns || []), '${version}'];
 globalThis.__configSeen = globalThis.RD_JD_CONFIG;`;
 }
 
-function runLoader(storageValues = {}, { timers, time = NOW, listeners = [] } = {}) {
+const PROFILE = 'rdJdLoader.profile.v1';
+const configuredProfile = {
+  jdownloaderEndpoint: 'https://jd.invalid:8181/flash/add', authorizedHost: 'jd.invalid', excludedDomains: ['example.com']
+};
+
+function runLoader(storageValues = {}, {
+  timers, time = NOW, listeners = [], configured = true, hostname = 'page.invalid', script = loaderSource
+} = {}) {
   const storage = storageValues instanceof Map ? storageValues : new Map(Object.entries(storageValues));
   const requests = [];
   const menus = new Map();
   const alerts = [];
   let syntaxChecks = 0;
   const context = {
+    URL, location: { hostname },
     Function: function (source) { syntaxChecks++; return new Function(source); },
     Date: class extends Date { static now() { return time; } },
     console: { error() {}, info() {}, warn() {} },
@@ -50,7 +58,8 @@ function runLoader(storageValues = {}, { timers, time = NOW, listeners = [] } = 
         else callback();
       }
     },
-    GM_getValue: (key, fallback) => storage.has(key) ? storage.get(key) : fallback,
+    GM_getValue: (key, fallback) => storage.has(key) ? storage.get(key) :
+      (configured && key === PROFILE ? configuredProfile : fallback),
     GM_setValue(key, value) {
       storage.set(key, value);
       listeners.filter(l => l.key === key && l.context !== context).forEach(l => l.callback(key, null, value, true));
@@ -60,9 +69,9 @@ function runLoader(storageValues = {}, { timers, time = NOW, listeners = [] } = 
     GM_registerMenuCommand: (label, callback) => menus.set(label, callback),
     GM_xmlhttpRequest: request => requests.push(request)
   };
-  vm.runInNewContext(loaderSource, context, { filename: 'loader.user.js' });
+  vm.runInNewContext(script, context, { filename: 'loader.user.js' });
   return {
-    alerts, context, requests, storage, syntaxChecks: () => syntaxChecks, advance: ms => { time += ms; },
+    menus, alerts, context, requests, storage, syntaxChecks: () => syntaxChecks, advance: ms => { time += ms; },
     checkManually: () => menus.get('Check for shared-core updates now')(),
     runs: () => Array.from(context.__coreRuns || [])
   };
@@ -88,7 +97,7 @@ test('loader metadata grants the Contents API host', () => {
   assert.doesNotMatch(loaderSource, /^\/\/\s*@connect\s+raw\.githubusercontent\.com\s*$/m);
 });
 
-test('fresh install fetches current main as raw source, caches, and executes it once', () => {
+test('configured install fetches current main as raw source, caches, and executes it once', () => {
   const h = runLoader({ [STORAGE.etag]: '"orphaned-etag"' });
   assert.equal(h.requests.length, 1);
   assertRequest(h.requests[0]);
@@ -99,7 +108,7 @@ test('fresh install fetches current main as raw source, caches, and executes it 
   assert.equal(h.storage.get(STORAGE.etag), '"core-721"');
   assert.deepEqual(h.runs(), ['7.2.1']);
   assert.equal(h.context.__configSeen, h.context.RD_JD_CONFIG);
-  assert.equal(h.context.__configSeen.jdownloaderEndpoint, 'https://jdownloader.example.com/flash/add');
+  assert.equal(h.context.__configSeen.jdownloaderEndpoint, configuredProfile.jdownloaderEndpoint);
   assert.deepEqual(Array.from(h.context.__configSeen.excludedDomains), ['example.com']);
   assert.equal(Object.isFrozen(h.context.__configSeen), true);
   assert.deepEqual(h.alerts, []);
@@ -474,4 +483,143 @@ test('a one-page exception in an already started version does not downgrade ever
   assert.equal(h.storage.get(STORAGE.started), '7.2.1');
   assert.equal(h.storage.has(STORAGE.status), false);
   assert.equal(h.requests.length, 0);
+});
+
+const setup = 'Configure JDownloader and exclusions';
+function configure(h, answers, approve = true) {
+  const prompts = [];
+  h.context.window.prompt = (label, initial) => {
+    prompts.push({ label, initial });
+    return answers.shift() ?? null;
+  };
+  h.context.window.confirm = message => {
+    prompts.push({ label: message });
+    return approve;
+  };
+  h.menus.get(setup)();
+  return prompts;
+}
+
+test('both existing identities use matching native release URLs and equivalent loader logic', () => {
+  const compat = fs.readFileSync(path.join(__dirname, '..', 'real-debrid-jdownloader-loader.example.user.js'), 'utf8');
+  assert.equal(compat, require('../scripts/compat-loader.cjs')(loaderSource));
+  for (const [source, suffix, name, namespace] of [
+    [loaderSource, '', 'Real-Debrid OAuth + JDownloader', 'https://tampermonkey.net/'],
+    [compat, '.example', 'Real-Debrid OAuth + JDownloader Loader', 'local.real-debrid.jdownloader.loader']
+  ]) {
+    const fields = key => source.split('\n').filter(line => line.startsWith('// @' + key + ' ')).map(line => line.slice(key.length + 4).trim());
+    const url = 'https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader' + suffix + '.user.js';
+    assert.deepEqual(fields('name'), [name]);
+    assert.deepEqual(fields('namespace'), [namespace]);
+    assert.deepEqual(fields('version'), ['1.3.0']);
+    assert.deepEqual(fields('updateURL'), [url]);
+    assert.deepEqual(fields('downloadURL'), [url]);
+    assert.deepEqual(fields('connect'), ['api.github.com', 'api.real-debrid.com']);
+    assert.deepEqual(fields('match'), ['*://*/*']);
+    assert.match(source, /^\/\/ @noframes$/m);
+    assert.doesNotMatch(source, /@require|@updateURL\s+none|jdownloaderEndpoint:\s*['"]/);
+    for (const d of ['mdblist.com','imdb.com','soundcloud.com','mediafire.com','google.com','real-debrid.com',
+      'icloud.com','apple.com','cnn.com','facebook.com','instagram.com','x.com','threads.net','chatgpt.com','youtube.com']) {
+      for (const pattern of ['*://' + d + '/*', '*://*.' + d + '/*']) assert.ok(fields('exclude').includes(pattern));
+    }
+  }
+});
+
+test('unconfigured or invalid profiles leave cached code, OAuth and network idle', () => {
+  for (const value of [null, false, {}, [], 'text', { ...configuredProfile, authorizedHost:'*' },
+    { ...configuredProfile, authorizedHost:'invalid' }, { ...configuredProfile, excludedDomains:'oops' },
+    { ...configuredProfile, excludedDomains:[null] }, { ...configuredProfile, excludedDomains:['a..b'] },
+    { ...configuredProfile, jdownloaderEndpoint:'https://user:pass@jd.invalid/add' }]) {
+    const data = { [PROFILE]:value, [STORAGE.source]:core(), rdOauthAccessToken:'fixture' };
+    const h = runLoader(data, { configured:false });
+    assert.deepEqual([...h.menus.keys()], [setup]);
+    assert.equal(h.context.RD_JD_CONFIG, undefined);
+    assert.deepEqual(Object.fromEntries(h.storage), data);
+    assert.deepEqual(h.runs(), []);
+    assert.deepEqual(h.requests, []);
+    assert.deepEqual(h.alerts, []);
+  }
+});
+
+test('explicit configuration survives replacement and normalizes domain boundaries before any work', () => {
+  const h = runLoader({}, {configured:false});
+  const prompts = configure(h, ['https://JD.invalid:8181/flash/add', ' .EXAMPLE.com.,example.com ']);
+  assert.match(prompts.at(-1).label, /jd\.invalid:8181\/flash\/add/);
+  assert.deepEqual(structuredClone(h.storage.get(PROFILE)), configuredProfile);
+  assert.equal(h.storage.size, 1);
+  assert.equal(h.requests.length, 0);
+  for (const hostname of ['EXAMPLE.com.', 'deep.a.example.com']) {
+    const tab = runLoader(h.storage, { configured:false, hostname });
+    assert.equal(tab.menus.size, 0);
+    assert.equal(tab.requests.length, 0);
+    assert.equal(tab.context.RD_JD_CONFIG, undefined);
+  }
+  const updated = runLoader(h.storage, {configured:false, hostname:'notexample.com', script:loaderSource.replace('1.3.0','1.3.1')});
+  assertRequest(updated.requests[0]);
+  assert.equal(updated.context.RD_JD_CONFIG.jdownloaderEndpoint, configuredProfile.jdownloaderEndpoint);
+  assert.ok(Object.isFrozen(updated.context.RD_JD_CONFIG.excludedDomains));
+  assert.ok(!JSON.stringify(updated.requests).includes('jd.invalid'));
+  assert.ok(!JSON.stringify(updated.requests).includes('example.com'));
+});
+
+test('cancellation, refusal, invalid endpoints and invalid exclusions never partially write settings', () => {
+  const h = runLoader({[PROFILE]:configuredProfile,[STORAGE.lastAttempt]:NOW});
+  const url = 'http://localhost:9666/flash/add';
+  for (const bad of ['', 'javascript:alert(1)', 'file:///path','https://user:pass@jd.invalid/add',
+    'https://jd.invalid/add?token=x', 'https://jd.invalid/add#', 'https://jd.invalid/', 'https://*.invalid/add',
+    'https://test.api.github.com/add', 'https://%61.invalid/add',
+    'https://api.real-debrid.com/add','https://api.github.com/add','https://jdownloader.example.com/flash/add']) {
+    configure(h,[bad,'']);
+    assert.equal(h.storage.get(PROFILE),configuredProfile);
+  }
+  for (const answers of [[null],[url,null],[url,'*.invalid'],[url,'a,,b'],[url,'http://domain.invalid'],[url,'-bad.invalid']]) {
+    configure(h,answers);
+    assert.equal(h.storage.get(PROFILE),configuredProfile);
+  }
+  configure(h,[url,''],false);
+  assert.equal(h.storage.get(PROFILE),configuredProfile);
+  configure(h,[url,'']);
+  assert.equal(h.storage.get(PROFILE).authorizedHost,'localhost');
+  assert.deepEqual(Array.from(h.storage.get(PROFILE).excludedDomains),[]);
+  assert.equal(h.requests.length,0);
+});
+
+test('in-place migration retains OAuth, exclusions, started core, backup, timestamps, ETag and history', () => {
+  const values = {
+    rdOauthAccessToken:'synthetic-access', rdOauthRefreshToken:'synthetic-refresh', rdOauthClientId:'id',
+    rdOauthClientSecret:'synthetic-secret', rdOauthAccessTokenExpiresAt:NOW+HOUR, rdOauthSessionGeneration:'generation',
+    'rdJd.recent.v1':{fixture:true}, 'rdJd.display.site.invalid':'compact',
+    [STORAGE.source]:core('7.7.0'),[STORAGE.backup]:core('7.6.3'),[STORAGE.started]:'7.7.0',
+    [STORAGE.lastAttempt]:NOW,[STORAGE.etag]:'cached',[STORAGE.status]:{available:'7.7.0',lastSuccess:NOW}
+  };
+  const h = runLoader(values,{configured:false});
+  configure(h,[configuredProfile.jdownloaderEndpoint,'example.com']);
+  const after = runLoader(h.storage,{configured:false});
+  assert.deepEqual(after.runs(),['7.7.0']);
+  assert.deepEqual(after.requests,[]);
+  assert.deepEqual(structuredClone(Object.fromEntries(after.storage)), { ...values, [PROFILE]:configuredProfile });
+  assert.equal(after.storage.size,Object.keys(values).length+1);
+  assert.doesNotMatch(JSON.stringify(h.alerts),/synthetic-|jd\.invalid/);
+});
+
+test('cached builds cannot accidentally redirect JD, pass OAuth to JD or submit to stale destinations', () => {
+  const src = core() + '\nglobalThis.send = GM_xmlhttpRequest;';
+  const h = runLoader({[PROFILE]:configuredProfile,[STORAGE.lastAttempt]:NOW,[STORAGE.source]:src});
+  let blocked = 0;
+  const submit = (url,headers={}) => h.context.send({method:'POST',url,headers,onerror(){blocked++;}});
+  const url = configuredProfile.jdownloaderEndpoint;
+  submit(url);
+  assert.equal(h.requests[0].redirect,'error');
+  submit('https://other.jd.invalid/flash/add');
+  submit(url + '/different');
+  submit(url, {authorization:'Bearer fixture'});
+  submit('https://api.real-debrid.com.evil.invalid/');
+  h.storage.set(PROFILE,{...configuredProfile,authorizedHost:'another.invalid'});
+  submit(url);
+  h.storage.set(PROFILE,{...configuredProfile,excludedDomains:['page.invalid']});
+  submit(url);
+  assert.equal(blocked,6);
+  assert.equal(h.requests.length,1);
+  h.context.send({method:'GET',url:'https://api.real-debrid.com/rest/1.0/hosts/domains'});
+  assert.equal(h.requests.length,2);
 });

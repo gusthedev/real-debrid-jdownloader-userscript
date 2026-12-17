@@ -32,24 +32,36 @@ Reset and Clear History keep active requests, downloaded files, settings and acc
 - The public core contains no personal JDownloader hostname, password, OAuth token, generated client secret, or account credential.
 - The Real-Debrid client ID in the core is the public client ID that Real-Debrid documents for open-source apps.
 - Per-user OAuth credentials and tokens are generated during authorization and remain in Tampermonkey storage in the browser.
-- The private JDownloader endpoint stays in a small loader installed locally in Tampermonkey.
+- Loader **1.3.0** stores the endpoint, authorized hostname and private exclusions under `rdJdLoader.profile.v1` in the existing script's Tampermonkey storage. Treat storage and backups as private. The public update URLs contain no settings.
 
-## Installation
+## Upgrade an installed loader in place
 
-1. Copy `real-debrid-jdownloader-loader.example.user.js` into Tampermonkey.
-2. Replace the example JDownloader endpoint with your own endpoint.
-3. In the loader metadata, replace the example `@connect` hostname with the exact hostname used by that endpoint. Keep this private value in the local loader; the remotely loaded core cannot grant access to it.
-4. Add any private domains on which the script should not run to `excludedDomains`.
-5. Save the loader and disable older copies of the full userscript.
-6. From Tampermonkey's menu for the loader, run **Connect or reconnect Real-Debrid (OAuth)** once in each browser.
+Do this once in **each browser profile** with a private 1.2.0 loader. Finish active batches first. Keep a private offline copy of the old source until you verify the upgrade. Never post it or export OAuth values for migration.
 
-**Upgrading a private loader from 1.1.4** requires one local edit per installation. Set its `@version` to **1.2.0** and replace the code from `// Resolve main through the Contents API` through the end with the matching section of the [example loader](real-debrid-jdownloader-loader.example.user.js). Keep your existing endpoint, `@connect` host and `excludedDomains`. Save and reload. There are no new grants. An automatic core update cannot replace the private loader.
+1. Open the existing script in the Tampermonkey dashboard. Note its exact `@name`, `@namespace`, full JDownloader address, matching `@connect` hostname and `excludedDomains`. Check any custom `@exclude` lines too.
+2. In the script's own settings, preserve private match patterns as user excludes. Add only the previously authorized JDownloader hostname to its user domain whitelist, or approve **only that host** when Tampermonkey asks during **Test connection**. Never allow all domains. If changing hosts later, remove the old permission.
+3. Replace the code **in the same editor** with the matching file below and save. Keep the same entry enabled. Deleting it or creating a second entry can lose access to existing OAuth, history and rollback data. For any other identity, keep the old script until there is a matching update channel.
 
-Older loaders need `// @grant GM_addValueChangeListener` (added in 1.1.3) for live updates between tabs, and `// @connect api.github.com` (since 1.1.2) for core updates. Without the value listener the downloader still works, but idle tabs need a reload to pick up changes. Reload older tabs after upgrading.
+| Existing name | Namespace | Source to copy |
+| --- | --- | --- |
+| Real-Debrid OAuth + JDownloader | `https://tampermonkey.net/` | [Standard loader](real-debrid-jdownloader-loader.user.js) |
+| Real-Debrid OAuth + JDownloader Loader | `local.real-debrid.jdownloader.loader` | [Original example identity](real-debrid-jdownloader-loader.example.user.js) |
+
+4. Enable **Check for updates** for this script. Clear any old disabled URL override or use the exact raw URL from the matching file's `@downloadURL`.
+5. On a trusted, non-excluded page, reload and choose **Configure JDownloader and exclusions** in Tampermonkey. Enter the full HTTP(S) endpoint including its add path, then comma-separated domains without wildcards. Prefer HTTPS. Credentials, query strings and fragments are rejected. Check the exact address before confirming. Cancelling leaves the previous profile intact.
+6. Reload existing tabs. Check **Settings** for the existing account and active core, then **Test connection** with an empty link list. There is no need to reconnect a working account. If access is denied, recheck the per-script domain permission. To revert manually, restore the original source in this same entry and disable native updates until ready to retry.
+
+Public exclusions remain in the metadata. Private domain exclusions also cover subdomains and stop the loader before it starts the core or checks GitHub. Use Tampermonkey user excludes to prevent injection itself or to retain path-specific rules. A missing or invalid profile leaves only the configuration menu available. The loader checks the saved destination again before dispatch and asks Tampermonkey to reject JDownloader redirects. Use a current Tampermonkey release and configure the final URL directly.
+
+## New installation
+
+Install the [standard loader](https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js) once. Configure it as in steps 4–6, authorize just your JDownloader hostname and choose **Connect or reconnect Real-Debrid (OAuth)** after reloading. Do not install the core or the compatibility loader alongside it.
 
 ## Automatic updates and recovery
 
-Loader **1.2.0** starts the cached core immediately. The first eligible page load after **one hour** checks `main` through GitHub's Contents API. Without a cached core, the retry interval is five minutes. Idle tabs never poll. **Check for shared-core updates now** bypasses the interval and revalidates the stored ETag. The repository is a trusted source of executable code. Review changes and protect the GitHub account with strong authentication.
+Tampermonkey checks the loader's `@updateURL` and downloads higher versions from its matching `@downloadURL` on `main`, on Tampermonkey's schedule. Check for script updates in the dashboard to request an earlier check. A merge alone does not force running tabs to reload. Loader updates replace source edits, so keep private values in the configuration menu. Native loader updates and shared-core rollback are independent. Automatic rollback covers the core only.
+
+Once configured, the loader starts the cached core immediately. The first eligible page load after **one hour** checks `main` through GitHub's Contents API. Without a cached core, the retry interval is five minutes. Idle tabs never poll. **Check for shared-core updates now** bypasses the interval and revalidates the stored ETag. The repository is a trusted source of executable code. Review changes and protect the GitHub account with strong authentication.
 
 - Tabs in one installation share a short reservation and recheck it after 100 ms before requesting an update. The reservation expires after 20 seconds if a tab disappears. Coordination is best effort because Tampermonkey storage can propagate late. Separate browsers and profiles check independently.
 - **Settings** shows the active version in this tab, the available version cached for the next page load, and the local time of the last successful check. Only a validated download or a 304 with a usable cache advances that time. A new version never replaces a running tab's controls or interrupts its downloads.
@@ -97,6 +109,8 @@ Removed anchors and their injected buttons are reconciled in the existing 150 ms
 ## Checks
 
 Development requires Node.js `>=26.13.1`. Use the version pinned in `.node-version` to match CI.
+
+Edit the standard loader first and run `node scripts/compat-loader.cjs` to regenerate the second identity. Tests check that the release files differ only in identity and update URLs.
 
 Install the locked test dependencies and run the Node suite. jsdom is used only for development. The userscript has no runtime package dependencies.
 

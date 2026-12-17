@@ -37,6 +37,7 @@ jobs:
       - name: Check syntax
         run: |
           node --check real-debrid-jdownloader.user.js
+          node --check real-debrid-jdownloader-loader.user.js
           node --check real-debrid-jdownloader-loader.example.user.js
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm test

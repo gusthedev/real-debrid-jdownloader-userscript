@@ -6,7 +6,7 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { createHash, webcrypto } = require('node:crypto');
 const source = readFileSync(join(__dirname, '..', 'real-debrid-jdownloader.user.js'), 'utf8');
-const loader = readFileSync(join(__dirname, '..', 'real-debrid-jdownloader-loader.example.user.js'), 'utf8');
+const loader = readFileSync(join(__dirname, '..', 'real-debrid-jdownloader-loader.user.js'), 'utf8');
 const sample = '<p><a href="https://files.example/item?t=opaque#part">North Pier.wav</a></p>';
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -213,6 +213,7 @@ test('timeouts are uncertain, rejected requests are retryable, and failures neve
 
 test('loader and core show pending, checked and rolled-back builds live in Settings across tabs', async t => {
   const shared = storage();
+  shared.data.set('rdJdLoader.profile.v1', {jdownloaderEndpoint:'https://jd.example/add', authorizedHost:'jd.example', excludedDomains:[]});
   const prefix = 'rdJdLoader.sharedCore.';
   shared.data.set(prefix + 'source.v1', source);
   shared.data.set(prefix + 'lastAttempt.v1', Date.now());
@@ -253,14 +254,41 @@ test('loader and core show pending, checked and rolled-back builds live in Setti
   assert.equal(next.requests.length, 0);
 });
 
+test('the native loader routes the core connection probe only to the approved private endpoint', async t => {
+  const shared = storage();
+  const jdownloaderEndpoint = 'https://private.invalid:8123/flash/add';
+  shared.data.set('rdJdLoader.profile.v1', { jdownloaderEndpoint, authorizedHost: 'private.invalid', excludedDomains: [] });
+  shared.data.set('rdJdLoader.sharedCore.source.v1', source);
+  shared.data.set('rdJdLoader.sharedCore.lastAttempt.v1', Date.now());
+  shared.data.set('rdOauthAccessToken', 'synthetic-token');
+  const h = await page(t, sample, shared, { script: loader });
+  h.key('KeyJ');
+  h.click(h.action('Settings'));
+  h.click(h.action('Test connection'));
+  assert.equal(h.requests.length, 1);
+  const [probe] = h.requests;
+  assert.equal(probe.url, jdownloaderEndpoint);
+  assert.equal(probe.method, 'POST');
+  assert.equal(probe.redirect, 'error');
+  assert.equal(new URLSearchParams(probe.data).get('urls'), '');
+  assert.doesNotMatch(JSON.stringify(probe), /synthetic-token/);
+  h.respond(probe, 'failed');
+  await tick();
+  assert.match(h.get('section').textContent, /Interface reachable/);
+  assert.doesNotMatch(h.root.textContent, /private\.invalid/);
+});
+
 test('excluded pages and a host discovery outage do not reject an update', async t => {
   const shared = storage();
   shared.data.clear();
   shared.data.set('rdJdLoader.sharedCore.source.v1', source);
   shared.data.set('rdJdLoader.sharedCore.lastAttempt.v1', Date.now());
-  const excluded = await page(t, sample, shared, { script: loader.replace("['example.com']", "['page.example']") });
+  const profile = {jdownloaderEndpoint:'https://jd.example/add', authorizedHost:'jd.example', excludedDomains:['page.example']};
+  shared.data.set('rdJdLoader.profile.v1', profile);
+  const excluded = await page(t, sample, shared, { script: loader });
   assert.equal(excluded.root, undefined);
   assert.equal(shared.data.has('rdJdLoader.sharedCore.started.v1'), false);
+  shared.data.set('rdJdLoader.profile.v1', {...profile, excludedDomains:[]});
   const h = await page(t, sample, shared, { script: loader });
   assert.equal(h.requests.length, 1);
   assert.match(h.requests[0].url, /hosts\/domains/);
