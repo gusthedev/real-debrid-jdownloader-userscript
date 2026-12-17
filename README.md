@@ -2,7 +2,7 @@
 
 This repository contains the shared, endpoint-free core for a Tampermonkey userscript that adds Real-Debrid and JDownloader buttons beside supported host links. JDownloader success is shown only after its configured endpoint returns HTTP 2xx and the Flash interface reports `success`.
 
-## Downloading with shared core 7.7.1
+## Downloading with shared core 7.7.2
 
 **Download** unlocks the link with Real-Debrid and opens it locally. **Send to JD** sends the original supported URL to JDownloader. Each destination tracks its own results. A JDownloader send never prevents a local download.
 
@@ -59,7 +59,7 @@ Install the [standard loader](https://raw.githubusercontent.com/gusthedev/real-d
 
 ## Changes in open tabs
 
-Reload older tabs once to run **loader 1.3.1 and core 7.7.1** together. The loader guards API requests even with a cached older core. The new core also guards browser downloads, pending actions and controls. Both loader identities keep their existing settings and OAuth sessions.
+Reload older tabs once to run **loader 1.3.1 and core 7.7.2** together. The loader guards API requests even with a cached older core. The new core also guards browser downloads, pending actions and controls. Both loader identities keep their existing settings and OAuth sessions.
 
 - Adding an exclusion hides the controls and stops new requests on the domain and its subdomains as soon as the change is visible to that tab. A missing or invalid profile also blocks requests. The loader checks storage before starting the core and before sending requests. It rechecks on settings notifications, page restoration, focus and return to a visible tab. There is no polling.
 - Downloads already handed to the browser or JDownloader continue. An outstanding token refresh can save rotated credentials. An update already in flight can populate the shared cache without starting the core on an excluded page. Excluding a page cannot retract links already revealed.
@@ -91,6 +91,14 @@ Tampermonkey stores the supported-host cache and the Real-Debrid OAuth client ID
 Core 7.3.0 stores host domains, their accepted timestamp, and non-secret request-ordering stamps together in `rdSupportedHostsStateV1`. Existing `rdHosts` / `rdHostsUpdated` values provide the initial fallback until the first request publishes this record. They are retained for compatibility but are no longer updated or authoritative once the new record exists. An older tab writing those legacy keys cannot overwrite the upgraded cache. Host synchronization does not read, write, or broadcast OAuth credentials or private loader configuration.
 
 The status command reports only whether the OAuth fields exist and when the access token expires. It never displays their values. Its JDownloader check submits the normal form fields with an empty `urls` value, so it does not add a download; it accepts either documented Flash-interface result as proof that the interface itself is reachable.
+
+## Connect Real-Debrid from the Tampermonkey menu
+
+1. On an allowed page, choose **Connect or reconnect Real-Debrid (OAuth)** in Tampermonkey. This opens **Settings** with **Connect** focused. You can also use Option/Alt + Shift + J and choose **Settings**.
+2. Click **Connect** or press Enter. The browser can now open the authorization tab directly from your action. Choose **Copy code and open Real-Debrid** and approve the connection there. Keep the original page open.
+3. If the browser still blocks the tab, copy the code from the browser prompt, choose **OK** and open the displayed Real-Debrid address in another tab. Enter the code there. **Cancel** stops the attempt and keeps any saved session.
+
+You can leave popup blocking enabled. A successful connection updates the account status in **Settings**. Authorization never starts a download by itself.
 
 ## OAuth disconnect and recovery
 
