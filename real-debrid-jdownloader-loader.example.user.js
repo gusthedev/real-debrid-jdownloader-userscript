@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader Loader
 // @namespace    local.real-debrid.jdownloader.loader
-// @version      1.2.0
+// @version      1.3.0
+// @updateURL    https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.example.user.js
+// @downloadURL  https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.example.user.js
 // @description  Loads the shared Real-Debrid/JDownloader script with private local configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -42,7 +44,6 @@
 // @grant        GM_registerMenuCommand
 // @connect      api.github.com
 // @connect      api.real-debrid.com
-// @connect      jdownloader.example.com
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
@@ -50,11 +51,80 @@
 (function () {
   'use strict';
 
-  // Keep your real endpoint and private domains in your locally installed copy.
-  globalThis.RD_JD_CONFIG = Object.freeze({
-    jdownloaderEndpoint: 'https://jdownloader.example.com/flash/add',
-    excludedDomains: ['example.com']
+  const PROFILE_KEY = 'rdJdLoader.profile.v1';
+  const hostname = location.hostname.toLowerCase().replace(/\.+$/, '');
+
+  function domain(value) {
+    if (typeof value !== 'string') return '';
+    const name = value.trim().toLowerCase().replace(/^\.|\.$/g, '');
+    if (name.length > 253 || !name.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return '';
+    return name;
+  }
+
+  function endpoint(input) {
+    if (typeof input !== 'string' || !/^https?:\/\/[^/%]+\//i.test(input) ||
+        /[\s\\?#@\x00-\x1f\x7f]/.test(input)) return null;
+    try {
+      const url = new URL(input);
+      const host = url.hostname;
+      if (!host || url.username || url.password || url.pathname === '/' ||
+          (domain(host) !== host && !host.startsWith('[')) ||
+          host === 'jdownloader.example.com' ||
+          ['api.github.com', 'api.real-debrid.com'].some(d => host === d || host.endsWith('.' + d))) return null;
+      return url;
+    } catch { return null; }
+  }
+
+  function readProfile() {
+    const saved = GM_getValue(PROFILE_KEY, null);
+    const url = endpoint(saved?.jdownloaderEndpoint);
+    if (!url || url.hostname !== saved.authorizedHost || !Array.isArray(saved.excludedDomains)) return null;
+    const excludedDomains = saved.excludedDomains.map(domain);
+    if (excludedDomains.includes('')) return null;
+    return Object.freeze({ jdownloaderEndpoint: url.href, excludedDomains: Object.freeze(excludedDomains) });
+  }
+
+  const profile = readProfile();
+  const excluded = config => config.excludedDomains.some(d => hostname === d || hostname.endsWith('.' + d));
+  if (profile && excluded(profile)) return;
+
+  GM_registerMenuCommand('Configure JDownloader and exclusions', () => {
+    const existing = readProfile();
+    const input = window.prompt('Full JDownloader HTTP(S) address including the add path. No credentials, query or fragment.',
+      existing?.jdownloaderEndpoint || '');
+    if (input === null) return;
+    const url = endpoint(input.trim());
+    if (!url) return notifyManual('Invalid JDownloader endpoint. Nothing saved.');
+    const skip = window.prompt('Exclude these domains and their subdomains (comma-separated, optional)',
+      existing?.excludedDomains.join(', ') || '');
+    if (skip === null) return;
+    const excludedDomains = skip.trim() ? [...new Set(skip.split(',').map(domain))] : [];
+    if (excludedDomains.includes('')) return notifyManual('Use domain names without URLs or wildcards. Nothing saved.');
+    if (!window.confirm('Authorize JDownloader submissions to ' + url.href + '?\n' +
+        'Allow only ' + url.hostname + ' in Tampermonkey. Reload open tabs after saving.')) return;
+    GM_setValue(PROFILE_KEY, { jdownloaderEndpoint: url.href, authorizedHost: url.hostname, excludedDomains });
+    notifyManual('Settings saved. Reload open tabs.');
   });
+  // Missing, corrupt or unapproved profiles never execute cached code or make a request.
+  if (!profile) return;
+  globalThis.RD_JD_CONFIG = profile;
+
+  // Also protect older cached cores after a native loader upgrade. Recheck
+  // authorization at dispatch, including in tabs open during a profile change.
+  function coreRequest(request) {
+    const destination = new URL(request.url);
+    if (destination.origin === 'https://api.real-debrid.com' && !destination.username && !destination.password) {
+      return GM_xmlhttpRequest(request);
+    }
+    const current = readProfile();
+    if (request.method !== 'POST' || request.url !== profile.jdownloaderEndpoint ||
+        current?.jdownloaderEndpoint !== request.url || excluded(current) ||
+        Object.keys(request.headers || {}).some(name => name.toLowerCase() === 'authorization')) {
+      request.onerror?.();
+      return;
+    }
+    return GM_xmlhttpRequest({ ...request, redirect: 'error' });
+  }
 
   // Resolve main through the Contents API instead of the raw-content edge cache.
   const SHARED_SCRIPT_URL = 'https://api.github.com/repos/gusthedev/real-debrid-jdownloader-userscript/contents/real-debrid-jdownloader.user.js?ref=main';
@@ -150,13 +220,19 @@
     return '';
   }
 
+  // Bind the request guard for both current and rollback builds. The core
+  // remains trusted executable code, not an untrusted sandbox guest.
+  function runCore(source, GM_xmlhttpRequest) {
+    return eval(`${source}\n//# sourceURL=real-debrid-jdownloader.user.js`);
+  }
+
   // Callers validate source when reading the cache or receiving an update.
   function executeSharedCore(source) {
     if (executionAttempted) return source;
     executionAttempted = true;
     try {
       // New cores return false for excluded pages. Legacy cores return undefined.
-      if (eval(`${source}\n//# sourceURL=real-debrid-jdownloader.user.js`) === false) return source;
+      if (runCore(source, coreRequest) === false) return source;
     } catch (error) {
       console.error('[RD + JD loader] Could not start the shared script.', error);
       // A partial startup may already have installed menus and observers.
