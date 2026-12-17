@@ -2,7 +2,7 @@
 
 This repository contains the shared, endpoint-free core for a Tampermonkey userscript that adds Real-Debrid and JDownloader buttons beside supported host links. JDownloader success is shown only after its configured endpoint returns HTTP 2xx and the Flash interface reports `success`.
 
-## Downloading with shared core 7.7.0
+## Downloading with shared core 7.7.1
 
 **Download** unlocks the link with Real-Debrid and opens it locally. **Send to JD** sends the original supported URL to JDownloader. Each destination tracks its own results. A JDownloader send never prevents a local download.
 
@@ -32,7 +32,7 @@ Reset and Clear History keep active requests, downloaded files, settings and acc
 - The public core contains no personal JDownloader hostname, password, OAuth token, generated client secret, or account credential.
 - The Real-Debrid client ID in the core is the public client ID that Real-Debrid documents for open-source apps.
 - Per-user OAuth credentials and tokens are generated during authorization and remain in Tampermonkey storage in the browser.
-- Loader **1.3.0** stores the endpoint, authorized hostname and private exclusions under `rdJdLoader.profile.v1` in the existing script's Tampermonkey storage. Treat storage and backups as private. The public update URLs contain no settings.
+- Loader **1.3.1** stores the endpoint, authorized hostname and private exclusions under `rdJdLoader.profile.v1` in the existing script's Tampermonkey storage. Treat storage and backups as private. The public update URLs contain no settings.
 
 ## Upgrade an installed loader in place
 
@@ -56,6 +56,17 @@ Public exclusions remain in the metadata. Private domain exclusions also cover s
 ## New installation
 
 Install the [standard loader](https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js) once. Configure it as in steps 4–6, authorize just your JDownloader hostname and choose **Connect or reconnect Real-Debrid (OAuth)** after reloading. Do not install the core or the compatibility loader alongside it.
+
+## Changes in open tabs
+
+Reload older tabs once to run **loader 1.3.1 and core 7.7.1** together. The loader guards API requests even with a cached older core. The new core also guards browser downloads, pending actions and controls. Both loader identities keep their existing settings and OAuth sessions.
+
+- Adding an exclusion hides the controls and stops new requests on the domain and its subdomains as soon as the change is visible to that tab. A missing or invalid profile also blocks requests. The loader checks storage before starting the core and before sending requests. It rechecks on settings notifications, page restoration, focus and return to a visible tab. There is no polling.
+- Downloads already handed to the browser or JDownloader continue. An outstanding token refresh can save rotated credentials. An update already in flight can populate the shared cache without starting the core on an excluded page. Excluding a page cannot retract links already revealed.
+- Removing an exclusion restores controls on a previously running tab. Review remaining parts and resume them yourself. A tab that started excluded or unconfigured needs a reload. If startup was interrupted before a core was cached, reload once the page is allowed.
+- Changing the authorized JDownloader address leaves local downloads available. Reload existing tabs before sending to the new address. Pending sends never switch destinations.
+
+Settings propagate through Tampermonkey within one installation. A suspended tab checks the latest saved state when it returns. It cannot detect an exclusion that was both added and removed while it missed all notifications.
 
 ## Automatic updates and recovery
 

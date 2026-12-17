@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.7.0
+// @version      7.7.1
 // @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '7.7.0';
+  const CORE_VERSION = '7.7.1';
   const loader = globalThis.RD_JD_LOADER;
   const RD_API_BASE = 'https://api.real-debrid.com/rest/1.0';
   const RD_OAUTH_BASE = 'https://api.real-debrid.com/oauth/v2';
@@ -116,6 +116,10 @@
   let supportedHostsState = null;
   let supportedHostsRequest = null;
   let processTimer = null;
+  let observer;
+  let suspended = false;
+  let accessGeneration = 0;
+
   let oauthConnectionPromise = null;
   let oauthRefreshPromise = null;
   let oauthSessionGeneration = '';
@@ -130,6 +134,43 @@
       this.status = status;
       this.apiCode = apiCode;
     }
+  }
+
+  // Check storage at actions and dispatch boundaries even if no event arrived.
+  // The generation stops a paused operation from resuming after re-enabling.
+  function pageAllowed(generation = accessGeneration) {
+    if (loader?.isAllowed) setPageAccess(loader.isAllowed());
+    return !suspended && generation === accessGeneration;
+  }
+
+  function setPageAccess(allowed) {
+    const pause = !allowed;
+    if (suspended === pause) return;
+    suspended = pause;
+    if (suspended) {
+      accessGeneration++;
+      observer?.disconnect();
+      window.clearTimeout(processTimer);
+      processTimer = null;
+      pendingRoots.clear();
+      pendingRemovedLinks.clear();
+      if (panel?.dialog.open) panel.dialog.close();
+    }
+    if (panel) panel.root.host.hidden = suspended;
+    for (const group of groups.values()) {
+      for (const pair of group.pairs) {
+        if (!suspended && !currentPair(pair)) processLink(pair.link);
+        pair.container.hidden = suspended || display === 'hidden';
+      }
+    }
+    if (allowed) {
+      startObserver();
+      rescanAllLinks();
+    }
+  }
+
+  function assertPageAccess(access) {
+    if (!pageAllowed(access)) throw new RequestError('Operation cancelled because page settings changed.');
   }
 
   function delay(milliseconds) {
@@ -314,6 +355,7 @@
   }
 
   function renderOAuthInstructions(popup, authorization) {
+    const access = accessGeneration;
     const userCode = String(authorization.user_code || '');
     const verificationUrl = new URL(String(authorization.verification_url || ''));
     if (!userCode || verificationUrl.protocol !== 'https:' || !isDomainOrSubdomain(normalizeHostname(verificationUrl.hostname), 'real-debrid.com')) {
@@ -339,6 +381,7 @@
       button.textContent = 'Copy code and open Real-Debrid';
       button.style.cssText = 'font:600 16px system-ui,sans-serif;padding:12px 18px;border:0;border-radius:7px;background:#1769e0;color:#fff;cursor:pointer';
       button.addEventListener('click', () => {
+        if (!pageAllowed(access)) return;
         try {
           const copyField = doc.createElement('textarea');
           copyField.value = userCode;
@@ -374,11 +417,11 @@
       button.focus();
     } catch {
       window.prompt('Copy this Real-Debrid authorization code, then continue:', userCode);
-      popup.location.href = verificationUrl.href;
+      if (pageAllowed(access)) popup.location.href = verificationUrl.href;
     }
   }
 
-  async function pollForOAuthCredentials(authorization, generation, popup) {
+  async function pollForOAuthCredentials(authorization, generation, popup, access) {
     const deviceCode = String(authorization.device_code || '');
     const expiresIn = Number(authorization.expires_in) || 0;
     let interval = Math.max(Number(authorization.interval) || 5, 2) * 1000;
@@ -391,6 +434,7 @@
 
     while (Date.now() < deadline) {
       await delay(interval);
+      assertPageAccess(access);
       if (popup.closed) throw new RequestError('Real-Debrid authorization cancelled.');
       assertCurrentOAuthOperation(generation);
       try {
@@ -419,6 +463,7 @@
   }
 
   async function runOAuthConnection(popup, generation) {
+    const access = accessGeneration;
     const authorization = await requestJson(
       `${RD_OAUTH_BASE}/device/code?${new URLSearchParams({
         client_id: RD_PUBLIC_CLIENT_ID,
@@ -427,8 +472,10 @@
     );
     assertCurrentOAuthOperation(generation);
     if (popup.closed) throw new RequestError('Real-Debrid authorization cancelled.');
+    assertPageAccess(access);
     renderOAuthInstructions(popup, authorization);
-    const credentials = await pollForOAuthCredentials(authorization, generation, popup);
+    const credentials = await pollForOAuthCredentials(authorization, generation, popup, access);
+    assertPageAccess(access);
     assertCurrentOAuthOperation(generation);
     const tokens = await postOAuthToken({
       client_id: credentials.clientId,
@@ -438,6 +485,7 @@
     });
     assertCurrentOAuthOperation(generation);
     if (popup.closed) throw new RequestError('Real-Debrid authorization cancelled.');
+    assertPageAccess(access);
     const accessToken = saveOAuthSession(credentials, tokens);
     // Only a completed device login changes identity. Refreshes retain it.
     GM_setValue(STORAGE.oauthGeneration, operationId());
@@ -494,7 +542,7 @@
     return refresh;
   }
 
-  async function getValidAccessToken(authorizationPopup = null) {
+  async function getValidAccessToken(authorizationPopup, access) {
     const generation = currentOAuthGeneration();
     const session = readOAuthSession();
     if (session.accessToken && Date.now() < session.expiresAt - TOKEN_EXPIRY_MARGIN) return { accessToken: session.accessToken, generation };
@@ -506,13 +554,16 @@
         if (!authorizationPopup || !isInvalidOAuthRefresh(error)) throw error;
       }
     }
+    assertPageAccess(access);
     if (authorizationPopup) return connectOAuth(authorizationPopup);
     throw new RequestError('Real-Debrid is not connected.');
   }
 
   async function requestRealDebrid(url, options = {}, authorizationPopup = null) {
-    let { accessToken, generation } = await getValidAccessToken(authorizationPopup);
+    const access = accessGeneration;
+    let { accessToken, generation } = await getValidAccessToken(authorizationPopup, access);
     const send = async token => {
+      assertPageAccess(access);
       assertCurrentOAuthOperation(generation);
       const response = await requestJson(url, {
         ...options,
@@ -526,11 +577,13 @@
     } catch (error) {
       assertCurrentOAuthOperation(generation);
       if (error.status !== 401 && error.apiCode !== 8) throw error;
+      assertPageAccess(access);
       try {
         accessToken = await refreshOAuthAccessToken();
       } catch (refreshError) {
         assertCurrentOAuthOperation(generation);
         if (!authorizationPopup || !isInvalidOAuthRefresh(refreshError)) throw refreshError;
+        assertPageAccess(access);
         ({ accessToken, generation } = await connectOAuth(authorizationPopup));
       }
       return send(accessToken);
@@ -742,6 +795,8 @@
   }
 
   async function showConnectionStatus() {
+    const access = accessGeneration;
+    if (loader?.canSendToJD?.() === false) return notify('JDownloader settings changed. Reload before testing.');
     const endpointUrl = new URL(config.jdownloaderEndpoint);
     const lines = [
       `Real-Debrid OAuth: ${describeOAuthStatus()}`,
@@ -757,7 +812,7 @@
     } catch (error) {
       lines[3] = `JDownloader check: failed — ${error.message}`;
     }
-    window.alert(lines.join('\n'));
+    if (pageAllowed(access) && loader?.canSendToJD?.() !== false) window.alert(lines.join('\n'));
   }
 
   const LEDGER_KEY = 'rdJd.recent.v1';
@@ -922,6 +977,9 @@
   }
 
   async function sendGroups(batch, { single = null, retry = false, hidden = new Set() } = {}) {
+    const access = accessGeneration;
+    const canSend = () => pageAllowed(access) && loader?.canSendToJD?.() !== false;
+    if (!canSend()) return notify('JDownloader settings changed. Reload before sending.');
     const matches = group => single ? currentPair(single) : present(group, hidden.has(group.url));
     if (!batch.length || batch.some(g => !matches(g) || g.pending || jdState(g) === 'sending')) {
       notify('Links changed or are already being sent. Review the selection.');
@@ -951,6 +1009,7 @@
         notify('A selected link changed. Review the current page links.');
         return;
       }
+      if (!canSend()) return notify('JDownloader settings changed. Reload before sending.');
       submitted = true;
       let result;
       try {
@@ -984,8 +1043,11 @@
   }
 
   async function sendPageLinksToJDownloader() {
+    const access = accessGeneration;
     try {
-      if (!await loadSupportedHosts()) {
+      const ready = await loadSupportedHosts();
+      if (!pageAllowed(access)) return;
+      if (!ready) {
         notify('Supported hosts are still updating. Try again after refresh.');
         return;
       }
@@ -1102,11 +1164,17 @@
   async function showMultipleDownloads(popup, files, {
     auto = false, sent = new Set(), failures = [], identity = currentOAuthGeneration(), valid
   } = {}) {
+    const access = accessGeneration;
     if (files.length > 1 && typeof URL.createObjectURL === 'function') await prepareResultsDocument(popup);
     assertCurrentOAuthOperation(identity);
-    if (popup.closed || !valid()) throw new RequestError('Download cancelled or link changed.');
+    if (!pageAllowed(access) || popup.closed || !valid()) throw new RequestError('Download cancelled or link changed.');
     const view = downloadPage(popup, files, files.length + ' unlocked ' + (files.length === 1 ? 'file' : 'files'), failures);
     const { doc, actions, start, status } = view;
+    for (const { link } of actions) {
+      link.addEventListener('click', event => {
+        if (!pageAllowed(access)) event.preventDefault();
+      });
+    }
     let running = false;
     let cancelled = false;
     const run = async () => {
@@ -1121,13 +1189,16 @@
         if (popup.closed || cancelled || identity !== currentOAuthGeneration()) break;
         if (state.textContent) continue;
         // The source page can change during the delay or before a manual start.
-        if (!valid()) {
+        const allowed = pageAllowed(access);
+        if (!allowed || !valid()) {
           running = false;
           start.hidden = true;
           for (const action of actions) {
             if (!sent.has(action.file.url)) action.link.removeAttribute('href');
           }
-          status.textContent = 'A source link changed. Remaining requests stopped. Review Page links before continuing.';
+          status.textContent = allowed
+            ? 'A source link changed. Remaining requests stopped. Review Page links before continuing.'
+            : 'Page settings changed. Remaining requests stopped.';
           return;
         }
         // A separate frame keeps the results tab and manual links available even
@@ -1248,6 +1319,8 @@
   }
 
   async function downloadLocally(batch, { single = null, hidden = new Set(), reviewed = null, resume = false } = {}) {
+    const access = accessGeneration;
+    if (!pageAllowed(access)) return;
     const matches = g => single ? currentPair(single) : present(g, hidden.has(g.url));
     if (!batch.length || batch.some(g => !matches(g) || localState(g) === 'unlocking')) {
       return notify('A link changed or is already being unlocked. Review the list.');
@@ -1263,6 +1336,7 @@
       if (!window.confirm('This file was already requested or delivery is uncertain. Download again?')) return;
     }
     if (!reviewed && batch.some(g => !eligible(g, true))) return notify('Review the updated local selection.');
+    if (!pageAllowed(access)) return;
     const popup = window.open('', '_blank');
     if (!popup) return notify('Allow popups on this site to download the files.', undefined, true);
     preparePopup(popup);
@@ -1290,13 +1364,13 @@
       if (claim.entries && batch.length > 1) renewal = keepBatchActive(claim);
       assertCurrentOAuthOperation(startedAs);
       for (const [i, group] of batch.entries()) {
-        if (popup.closed || !matches(group)) throw new RequestError('Download cancelled or link changed.');
+        if (!pageAllowed(access) || popup.closed || !matches(group)) throw new RequestError('Download cancelled or link changed.');
         if (batch.length > 1) preparePopup(popup, 'Unlocking file ' + (i + 1) + ' of ' + batch.length + '…');
         try {
           const reuse = (resume || !reviewed) && previousState.get(group) === 'paused';
           const resolved = await resolveFiles(group, popup, identity, reuse);
           identity = resolved.generation;
-          if (!matches(group) || popup.closed) throw new RequestError('Download cancelled or link changed.');
+          if (!pageAllowed(access) || !matches(group) || popup.closed) throw new RequestError('Download cancelled or link changed.');
           group.files = resolved.files;
           group.identity = identity;
           completed.set(group, resolved.files);
@@ -1310,7 +1384,7 @@
       }
       if (identity !== undefined) assertCurrentOAuthOperation(identity);
       const valid = () => [...completed.keys()].every(matches);
-      if (popup.closed || !valid()) throw new RequestError('Download cancelled or link changed.');
+      if (!pageAllowed(access) || popup.closed || !valid()) throw new RequestError('Download cancelled or link changed.');
       if (single && files.size === 1) {
         popup.location.href = [...files.keys()][0];
         first.files = null;
@@ -1439,7 +1513,7 @@
   }
 
   function renderPair(pair) {
-    pair.container.hidden = display === 'hidden';
+    pair.container.hidden = suspended || display === 'hidden';
     labelButton(pair.rd, 'RD', pair.group, display === 'compact');
     labelButton(pair.jd, 'JD', pair.group, display === 'compact');
   }
@@ -1452,7 +1526,7 @@
   function handleClick(event) {
     event.preventDefault();
     event.stopPropagation();
-    if (event.isTrusted === false) return;
+    if (event.isTrusted === false || !pageAllowed()) return;
     const button = event.currentTarget;
     const pair = controlsByButton.get(button);
     if (!pair || button.disabled) return;
@@ -1474,7 +1548,7 @@
   }
 
   function processLink(link) {
-    if (!isAnchorNode(link)) return;
+    if (suspended || !isAnchorNode(link)) return;
     const url = currentTarget(link);
     const existing = injectedControls.get(link);
     if (existing && existing.url === url && existing.container.children[0] === existing.rd &&
@@ -1564,7 +1638,7 @@
   }
 
   function startObserver() {
-    const observer = new MutationObserver(mutations => {
+    observer ??= new MutationObserver(mutations => {
       let changed = false;
       for (const mutation of mutations) {
         if (mutation.type === 'attributes') {
@@ -1584,6 +1658,7 @@
   }
 
   function rescanAllLinks() {
+    if (suspended) return;
     document.querySelectorAll('a[href]').forEach(processLink);
     refreshPanel();
   }
@@ -1626,7 +1701,7 @@
       --green:light-dark(#006456,#75dcca);--warn:light-dark(#964300,#ffc17f);
       --shadow:0 10px 42px #091b3630}
     *{box-sizing:border-box}
-    [hidden]{display:none!important}
+    :host([hidden]),[hidden]{display:none!important}
     dialog,.dock,.notice{font:14px/1.4 system-ui,sans-serif;color:var(--ink);background:var(--surface);
       border:1px solid var(--edge);border-radius:18px;box-shadow:var(--shadow)}
     dialog{padding:0;width:min(620px,96vw);max-height:88dvh;max-width:none;margin:auto;overflow:hidden}
@@ -1702,12 +1777,13 @@
     button.type = 'button';
     button.addEventListener('click', event => {
       event.stopPropagation();
-      if (event.isTrusted !== false) callback();
+      if (event.isTrusted !== false && pageAllowed()) callback();
     });
     return button;
   }
 
   function notify(detail, summary = detail, error = false) {
+    if (suspended) return;
     if (!panel) return window.alert(detail);
     const node = panel.dialog.open ? panel.inline : panel.notice;
     node.textContent = summary;
@@ -1775,6 +1851,7 @@
     row('Real-Debrid', describeOAuthStatus(), command('Connect', connectFromMenu));
     row('JDownloader', panel.jdReport || 'Not tested this visit', command('Test connection', async () => {
       if (panel.testing) return;
+      if (loader?.canSendToJD?.() === false) return notify('JDownloader settings changed. Reload before testing.');
       panel.testing = true;
       panel.jdReport = 'Checking…';
       refreshPanel();
@@ -1821,6 +1898,7 @@
         'for these links. Active requests and downloaded files are kept.')) return;
 
     // Re-read after confirmation so a different tab's new request cannot be erased.
+    if (!pageAllowed()) return;
     try {
       const current = canShare ? readRecent() : new Map();
       const before = current.size;
@@ -2158,7 +2236,7 @@
   }
 
   function refreshPanel() {
-    if (!panel) return;
+    if (suspended || !panel) return;
     if (lastPage !== location.href) {
       lastPage = location.href;
       activity.clear();
@@ -2205,7 +2283,7 @@
   }
 
   function openPanel(view = 'quick') {
-    if (!panel) return;
+    if (!panel || !pageAllowed()) return;
     panel.view = view;
     if (view === 'select') {
       panel.chosen = defaultSelection();
@@ -2311,7 +2389,7 @@
       if (!event.isTrusted || event.defaultPrevented || !event.altKey || !event.shiftKey ||
           event.metaKey || event.ctrlKey || event.repeat || event.target?.isContentEditable ||
           event.target?.matches?.('input,select,textarea,[role=textbox]')) return;
-      if (!['KeyJ', 'KeyS'].includes(event.code)) return;
+      if (!['KeyJ', 'KeyS'].includes(event.code) || !pageAllowed()) return;
       event.preventDefault();
       openPanel(event.code === 'KeyS' ? 'select' : 'quick');
     });
@@ -2382,6 +2460,7 @@
     GM_registerMenuCommand('Connect or reconnect Real-Debrid (OAuth)', connectFromMenu);
     GM_registerMenuCommand('Disconnect Real-Debrid on this browser', async () => {
       if (!window.confirm('Disconnect Real-Debrid and clear this browser’s saved OAuth session?')) return;
+      if (!pageAllowed()) return;
       const disconnect = disconnectOAuth();
       notify('Real-Debrid was disconnected on this browser.');
       await disconnect;
@@ -2402,6 +2481,7 @@
     }
   }
   startObserver();
+  loader?.onAccessChange?.(setPageAccess);
   startSupportedHostsSync();
   loadSupportedHosts().catch(error => console.error('[RD + JD] Initialization failed.', error));
   return true;

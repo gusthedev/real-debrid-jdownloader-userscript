@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader Loader
 // @namespace    local.real-debrid.jdownloader.loader
-// @version      1.3.0
+// @version      1.3.1
 // @updateURL    https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.example.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.example.user.js
 // @description  Loads the shared Real-Debrid/JDownloader script with private local configuration.
@@ -84,12 +84,18 @@
     return Object.freeze({ jdownloaderEndpoint: url.href, excludedDomains: Object.freeze(excludedDomains) });
   }
 
-  const profile = readProfile();
+  const initial = readProfile();
   const excluded = config => config.excludedDomains.some(d => hostname === d || hostname.endsWith('.' + d));
-  if (profile && excluded(profile)) return;
+  if (initial && excluded(initial)) return;
+
+  function allowedProfile() {
+    const current = readProfile();
+    return current && !excluded(current) ? current : null;
+  }
 
   GM_registerMenuCommand('Configure JDownloader and exclusions', () => {
     const existing = readProfile();
+    if (existing && excluded(existing)) return;
     const input = window.prompt('Full JDownloader HTTP(S) address including the add path. No credentials, query or fragment.',
       existing?.jdownloaderEndpoint || '');
     if (input === null) return;
@@ -101,24 +107,48 @@
     const excludedDomains = skip.trim() ? [...new Set(skip.split(',').map(domain))] : [];
     if (excludedDomains.includes('')) return notifyManual('Use domain names without URLs or wildcards. Nothing saved.');
     if (!window.confirm('Authorize JDownloader submissions to ' + url.href + '?\n' +
-        'Allow only ' + url.hostname + ' in Tampermonkey. Reload open tabs after saving.')) return;
+        'Allow only ' + url.hostname + ' in Tampermonkey.')) return;
+    if (JSON.stringify(existing) !== JSON.stringify(readProfile())) {
+      return notifyManual('Settings changed in another tab. Reopen configuration to review them.');
+    }
     GM_setValue(PROFILE_KEY, { jdownloaderEndpoint: url.href, authorizedHost: url.hostname, excludedDomains });
-    notifyManual('Settings saved. Reload open tabs.');
+    if (initial) reconcileProfile();
+    notifyManual('Settings saved. Reload after first setup or a change to the JDownloader address. Exclusions apply to new requests.');
   });
   // Missing, corrupt or unapproved profiles never execute cached code or make a request.
-  if (!profile) return;
-  globalThis.RD_JD_CONFIG = profile;
+  if (!initial) return;
+
+  // Bind JD to the profile approved at actual startup. An existing operation
+  // must never silently move to a newly configured destination.
+  let profile = initial;
+  globalThis.RD_JD_CONFIG = initial;
+  let accessChanged;
+  function reconcileProfile() {
+    const current = allowedProfile();
+    if (executionAttempted) accessChanged?.(Boolean(current));
+    else if (current) {
+      const source = readCachedSource();
+      if (source) executeSharedCore(source);
+    }
+  }
+
+  function coreMenu(label, callback, ...options) {
+    return GM_registerMenuCommand(label, (...args) => {
+      if (allowedProfile()) return callback(...args);
+    }, ...options);
+  }
 
   // Also protect older cached cores after a native loader upgrade. Recheck
   // authorization at dispatch, including in tabs open during a profile change.
   function coreRequest(request) {
+    const current = allowedProfile();
+    if (!current) return request.onerror?.();
     const destination = new URL(request.url);
     if (destination.origin === 'https://api.real-debrid.com' && !destination.username && !destination.password) {
       return GM_xmlhttpRequest(request);
     }
-    const current = readProfile();
     if (request.method !== 'POST' || request.url !== profile.jdownloaderEndpoint ||
-        current?.jdownloaderEndpoint !== request.url || excluded(current) ||
+        current.jdownloaderEndpoint !== request.url ||
         Object.keys(request.headers || {}).some(name => name.toLowerCase() === 'authorization')) {
       request.onerror?.();
       return;
@@ -156,6 +186,9 @@
 
   globalThis.RD_JD_LOADER = Object.freeze({
     getStatus,
+    isAllowed: () => Boolean(allowedProfile()),
+    canSendToJD: () => allowedProfile()?.jdownloaderEndpoint === profile.jdownloaderEndpoint,
+    onAccessChange(callback) { accessChanged = callback; },
     onStatusChange(callback) {
       refreshSettings = callback;
       if (typeof GM_addValueChangeListener === 'function') {
@@ -222,17 +255,21 @@
 
   // Bind the request guard for both current and rollback builds. The core
   // remains trusted executable code, not an untrusted sandbox guest.
-  function runCore(source, GM_xmlhttpRequest) {
+  function runCore(source, GM_xmlhttpRequest, GM_registerMenuCommand) {
     return eval(`${source}\n//# sourceURL=real-debrid-jdownloader.user.js`);
   }
 
   // Callers validate source when reading the cache or receiving an update.
   function executeSharedCore(source) {
     if (executionAttempted) return source;
+    const current = allowedProfile();
+    if (!current) return source;
+    profile = current;
+    globalThis.RD_JD_CONFIG = profile;
     executionAttempted = true;
     try {
       // New cores return false for excluded pages. Legacy cores return undefined.
-      if (runCore(source, coreRequest) === false) return source;
+      if (runCore(source, coreRequest, coreMenu) === false) return source;
     } catch (error) {
       console.error('[RD + JD loader] Could not start the shared script.', error);
       // A partial startup may already have installed menus and observers.
@@ -287,6 +324,10 @@
     window.setTimeout(() => {
       if (activeOwner() !== owner) {
         if (manual) notifyManual('Another tab took over the update check.');
+        return;
+      }
+      if (!allowedProfile()) {
+        GM_deleteValue(STORAGE.lease);
         return;
       }
       if ((!manual && !due(previousSource)) || GM_getValue(STORAGE.source, '') !== previousSource) {
@@ -382,7 +423,18 @@
   }
 
   GM_registerMenuCommand('Check for shared-core updates now', () => {
-    checkForSharedCoreUpdate(readCachedSource(), true);
+    if (allowedProfile()) checkForSharedCoreUpdate(readCachedSource(), true);
+  });
+
+  // Notifications can arrive late or be missed while a page is frozen.
+  // Always read storage, never apply an event's possibly stale payload.
+  if (typeof GM_addValueChangeListener === 'function') {
+    GM_addValueChangeListener(PROFILE_KEY, reconcileProfile);
+  }
+  window.addEventListener?.('focus', reconcileProfile);
+  window.addEventListener?.('pageshow', reconcileProfile);
+  window.document?.addEventListener('visibilitychange', () => {
+    if (!window.document.hidden) reconcileProfile();
   });
 
   let cachedSource = readCachedSource();
@@ -391,10 +443,8 @@
   } else if (typeof GM_addValueChangeListener === 'function') {
     // Other first-install tabs can use the winner's response without a reload.
     GM_addValueChangeListener(STORAGE.status, (_key, _old, _next, remote) => {
-      if (!remote || executionAttempted) return;
-      const shared = readCachedSource();
-      if (shared) executeSharedCore(shared);
+      if (remote && !executionAttempted) reconcileProfile();
     });
   }
-  if (due(cachedSource)) checkForSharedCoreUpdate(cachedSource);
+  if (due(cachedSource) && allowedProfile()) checkForSharedCoreUpdate(cachedSource);
 })();
