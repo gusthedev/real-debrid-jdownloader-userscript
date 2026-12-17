@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.7.1
+// @version      7.7.2
 // @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '7.7.1';
+  const CORE_VERSION = '7.7.2';
   const loader = globalThis.RD_JD_LOADER;
   const RD_API_BASE = 'https://api.real-debrid.com/rest/1.0';
   const RD_OAUTH_BASE = 'https://api.real-debrid.com/oauth/v2';
@@ -358,8 +358,20 @@
     const access = accessGeneration;
     const userCode = String(authorization.user_code || '');
     const verificationUrl = new URL(String(authorization.verification_url || ''));
-    if (!userCode || verificationUrl.protocol !== 'https:' || !isDomainOrSubdomain(normalizeHostname(verificationUrl.hostname), 'real-debrid.com')) {
+    if (!userCode || verificationUrl.username || verificationUrl.password || verificationUrl.protocol !== 'https:' ||
+        !isDomainOrSubdomain(normalizeHostname(verificationUrl.hostname), 'real-debrid.com')) {
       throw new RequestError('Real-Debrid returned invalid device-authorization instructions.');
+    }
+
+    if (!popup) {
+      // Keep the code out of the host page and leave this tab alive to poll.
+      const answer = window.prompt(
+        'Copy this code, then choose OK. Open ' + verificationUrl.href +
+        ' in another tab and enter the code there. Keep this tab open until connected.', userCode);
+      if (answer == null) throw new RequestError('Real-Debrid authorization cancelled.');
+      assertPageAccess(access);
+      notify('Waiting for approval. Enter the code on Real-Debrid in another tab.');
+      return;
     }
 
     try {
@@ -399,7 +411,8 @@
             return;
           }
         }
-        const authorizationTab = popup.open(verificationUrl.href, '_blank');
+        let authorizationTab;
+        try { authorizationTab = popup.open(verificationUrl.href, '_blank'); } catch { /* Reuse this tab below. */ }
         if (authorizationTab) {
           try { authorizationTab.opener = null; } catch { /* The tab is still safe to use. */ }
         } else {
@@ -416,26 +429,23 @@
       doc.body.append(heading, instructions, code, button, cancel, waiting);
       button.focus();
     } catch {
-      window.prompt('Copy this Real-Debrid authorization code, then continue:', userCode);
+      if (window.prompt('Copy this Real-Debrid authorization code, then continue:', userCode) == null) {
+        throw new RequestError('Real-Debrid authorization cancelled.');
+      }
       if (pageAllowed(access)) popup.location.href = verificationUrl.href;
     }
   }
 
-  async function pollForOAuthCredentials(authorization, generation, popup, access) {
+  async function pollForOAuthCredentials(authorization, generation, popup, access, deadline) {
     const deviceCode = String(authorization.device_code || '');
-    const expiresIn = Number(authorization.expires_in) || 0;
     let interval = Math.max(Number(authorization.interval) || 5, 2) * 1000;
-    const deadline = Date.now() + expiresIn * 1000;
     let transientFailures = 0;
-
-    if (!deviceCode || expiresIn <= 0) {
-      throw new RequestError('Real-Debrid returned incomplete device-authorization data.');
-    }
 
     while (Date.now() < deadline) {
       await delay(interval);
+      if (Date.now() >= deadline) break;
       assertPageAccess(access);
-      if (popup.closed) throw new RequestError('Real-Debrid authorization cancelled.');
+      if (popup?.closed) throw new RequestError('Real-Debrid authorization cancelled.');
       assertCurrentOAuthOperation(generation);
       try {
         const credentials = await requestJson(
@@ -471,10 +481,16 @@
       })}`
     );
     assertCurrentOAuthOperation(generation);
-    if (popup.closed) throw new RequestError('Real-Debrid authorization cancelled.');
+    if (popup?.closed) throw new RequestError('Real-Debrid authorization cancelled.');
     assertPageAccess(access);
+    const expiresIn = Number(authorization?.expires_in);
+    if (!authorization?.device_code || !Number.isFinite(expiresIn) || expiresIn <= 0) {
+      throw new RequestError('Real-Debrid returned incomplete device-authorization data.');
+    }
+    // Time spent copying the code in a blocking prompt counts toward expiry.
+    const deadline = Date.now() + expiresIn * 1000;
     renderOAuthInstructions(popup, authorization);
-    const credentials = await pollForOAuthCredentials(authorization, generation, popup, access);
+    const credentials = await pollForOAuthCredentials(authorization, generation, popup, access, deadline);
     assertPageAccess(access);
     assertCurrentOAuthOperation(generation);
     const tokens = await postOAuthToken({
@@ -484,7 +500,7 @@
       grant_type: RD_DEVICE_GRANT
     });
     assertCurrentOAuthOperation(generation);
-    if (popup.closed) throw new RequestError('Real-Debrid authorization cancelled.');
+    if (popup?.closed) throw new RequestError('Real-Debrid authorization cancelled.');
     assertPageAccess(access);
     const accessToken = saveOAuthSession(credentials, tokens);
     // Only a completed device login changes identity. Refreshes retain it.
@@ -1848,7 +1864,8 @@
       body.append(line);
       return line.firstChild;
     };
-    row('Real-Debrid', describeOAuthStatus(), command('Connect', connectFromMenu));
+    panel.connect = command('Connect', startConnection, 'primary');
+    row('Real-Debrid', describeOAuthStatus(), panel.connect);
     row('JDownloader', panel.jdReport || 'Not tested this visit', command('Test connection', async () => {
       if (panel.testing) return;
       if (loader?.canSendToJD?.() === false) return notify('JDownloader settings changed. Reload before testing.');
@@ -2419,23 +2436,34 @@
     syncRecent(true);
   }
 
-  async function connectFromMenu() {
-    const popup = window.open('', '_blank');
-    if (!popup) {
-      notify('Your browser blocked the authorization tab. Allow popups and try again.');
-      return;
-    }
-    preparePopup(popup, 'Preparing Real-Debrid authorization…');
+  function connectFromMenu() {
+    if (!pageAllowed()) return;
+    // Extension menu callbacks may lack the browser's user activation. The
+    // trusted Connect click opens the tab synchronously, before any await.
+    if (!panel) return startConnection();
+    openPanel('settings');
+    if (!panel.dialog.open) return;
+    panel.connect.focus();
+    notify('Choose Connect to open Real-Debrid authorization.');
+  }
+
+  async function startConnection() {
+    if (!pageAllowed()) return;
+    currentOAuthGeneration();
+    if (oauthConnectionPromise) return notify('Real-Debrid authorization is already in progress.');
+    let popup;
+    try { popup = window.open('', '_blank'); } catch { /* Use the native prompt below. */ }
+    if (popup) preparePopup(popup, 'Preparing Real-Debrid authorization…');
     try {
       const { generation } = await connectOAuth(popup);
       assertCurrentOAuthOperation(generation);
-      try { popup.close(); } catch { /* Nothing to close. */ }
       notify('Real-Debrid OAuth was connected successfully.');
     } catch (error) {
-      try { popup.close(); } catch { /* Nothing to close. */ }
       notify(`Real-Debrid could not be connected.\n\n${error.message}`, 'Connection cancelled or failed. Retry from Settings.', true);
+    } finally {
+      try { popup?.close(); } catch { /* Nothing to close. */ }
+      refreshPanel();
     }
-    refreshPanel();
   }
 
   async function refreshHosts() {

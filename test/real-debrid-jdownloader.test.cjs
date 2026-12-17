@@ -991,7 +991,9 @@ test('a late cancelled authorization cannot release the newer connection promise
   await finishAuthorization(harness, 1, 1, 1);
   await Promise.all([newConnection, sharedConnection]);
   assert.equal(harness.storage.get('rdOauthAccessToken'), 'new-access-token');
-  assert.equal(harness.alerts.filter(message => message.includes('connected successfully')).length, 2);
+  assert.equal(harness.popups.length, 2, 'a repeated command must not open a third, empty tab');
+  assert.equal(harness.alerts.filter(message => message.includes('connected successfully')).length, 1);
+  assert.ok(harness.alerts.some(message => message.includes('already in progress')));
 });
 
 test('late refresh outcomes cannot mutate a reconnected session or release its pending refresh', async t => {
