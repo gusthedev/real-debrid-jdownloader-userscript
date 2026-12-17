@@ -226,7 +226,7 @@ test('loader and core show pending, checked and rolled-back builds live in Setti
     assert.match(tab.get('section').textContent, /Last successful check pending/);
     assert.equal(tab.requests.length, 0);
   }
-  assert.equal(shared.data.get(prefix + 'started.v1'), '7.7.0');
+  assert.equal(shared.data.get(prefix + 'started.v1'), '7.7.1');
   // Trigger the hourly check in a third page. No live repository or network.
   shared.data.set(prefix + 'lastAttempt.v1', 0);
   const c = await page(t, sample, shared, { script: loader });
@@ -235,19 +235,19 @@ test('loader and core show pending, checked and rolled-back builds live in Setti
   assert.match(c.requests[0].url, /^https:\/\/api\.github\.com\//);
   c.key('KeyJ');
   c.click(c.action('Settings'));
-  const broken = source.replaceAll('7.7.0', '7.7.1').replace('  startObserver();', '  throw Error("observer failure");');
+  const broken = source.replaceAll('7.7.1', '7.7.2').replace(/^  startObserver\(\);$/m, '  throw Error("observer failure");');
   c.respond(c.requests[0], broken);
   for (const tab of [a, b, c]) {
     const text = tab.get('section').textContent;
-    assert.match(text, /Active version 7\.7\.0/);
-    assert.match(text, /Available version 7\.7\.1 · Reload to use it/);
+    assert.match(text, /Active version 7\.7\.1/);
+    assert.match(text, /Available version 7\.7\.2 · Reload to use it/);
     assert.ok(text.includes('Last successful check ' + new Date(shared.data.get(prefix + 'status.v1').lastSuccess).toLocaleString()));
     assert.equal(tab.d.querySelectorAll(controls).length, 1);
   }
   const failed = await page(t, sample, shared, { script: loader });
   assert.equal(failed.d.querySelectorAll(controls).length, 0);
   assert.equal(shared.data.get(prefix + 'source.v1'), source);
-  assert.match(a.get('section').textContent, /Rolled back after 7\.7\.1 failed to start/);
+  assert.match(a.get('section').textContent, /Rolled back after 7\.7\.2 failed to start/);
   assert.doesNotMatch(a.get('section').textContent, /Reload to use it/);
   const next = await page(t, sample, shared, { script: loader });
   assert.equal(next.d.querySelectorAll(controls).length, 1);
@@ -295,7 +295,7 @@ test('excluded pages and a host discovery outage do not reject an update', async
   h.requests[0].onerror({});
   await tick();
   assert.equal(shared.data.get('rdJdLoader.sharedCore.source.v1'), source);
-  assert.equal(shared.data.get('rdJdLoader.sharedCore.started.v1'), '7.7.0');
+  assert.equal(shared.data.get('rdJdLoader.sharedCore.started.v1'), '7.7.1');
   assert.equal(shared.data.has('rdJdLoader.sharedCore.status.v1'), false);
 });
 
@@ -307,7 +307,7 @@ test('keyboard navigation, display preferences, diagnostics and focus return', a
   h.key('KeyJ');
   assert.equal(h.get('dialog').open, true);
   h.click(h.action('Settings'));
-  assert.match(h.get('section').textContent, /Shared core · Active version 7\.7\.0/);
+  assert.match(h.get('section').textContent, /Shared core · Active version 7\.7\.1/);
   assert.match(h.get('section').textContent, /local loader to 1\.2\.0/);
   const setMode = mode => {
     const select = h.get('section select');
@@ -1202,4 +1202,226 @@ test('a long local batch renews only its own active reservations and clears the 
   await tick();
   assert.equal(renew, null);
   assert.deepEqual(shared.data.get(ledgerKey), []);
+});
+
+const profileKey = 'rdJdLoader.profile.v1';
+const approved = { jdownloaderEndpoint: 'https://jd.invalid/add', authorizedHost: 'jd.invalid', excludedDomains: [] };
+const blocked = { ...approved, excludedDomains: ['page.example'] };
+
+function liveStorage() {
+  const shared = localStorageFixture();
+  shared.data.set(profileKey, approved);
+  shared.data.set('rdJdLoader.sharedCore.source.v1', source);
+  shared.data.set('rdJdLoader.sharedCore.lastAttempt.v1', Date.now());
+  return shared;
+}
+
+test('live exclusions close the panel, stop controls and guard menus across tabs until allowed again', async t => {
+  const shared = liveStorage();
+  const a = await page(t, sample, shared, { script: loader });
+  const b = await page(t, sample, shared, { script: loader });
+  const oldButton = b.rd();
+  b.key('KeyJ');
+  const answers = [approved.jdownloaderEndpoint, 'page.example'];
+  a.w.prompt = () => answers.shift();
+  a.w.alert = () => {};
+  a.menus.get('Configure JDownloader and exclusions')();
+  for (const h of [a, b]) {
+    assert.equal(h.get('dialog').open, false);
+    assert.ok(!h.rd() || h.rd().parentNode.hidden);
+    assert.ok(h.root.host.hidden || !h.root.host.isConnected);
+    h.key('KeyJ');
+    h.menus.get('Review page links')();
+    await h.menus.get('Disconnect Real-Debrid on this browser')();
+    assert.equal(h.get('dialog').open, false);
+    assert.equal(h.requests.length, 0);
+  }
+  b.click(oldButton);
+  assert.equal(b.popups.length, 0);
+  assert.equal(shared.data.get('rdOauthAccessToken'), 'local-test');
+  b.d.querySelector('main').insertAdjacentHTML('beforeend', sample);
+  await wait(175);
+  assert.ok([...b.d.querySelectorAll(controls)].every(node => node.hidden));
+  b.w.GM_setValue(profileKey, approved);
+  a.w.dispatchEvent(new a.w.Event('pageshow'));
+  assert.equal(a.d.querySelectorAll(controls).length, 1);
+  assert.equal(a.rd().parentNode.hidden, false);
+  assert.equal(a.root.host.hidden, false);
+  assert.equal(a.requests.length, 0);
+});
+
+test('live profile wakeups reconcile missed changes without reinjection, requests or automatic replay', async t => {
+  const shared = liveStorage();
+  const h = await page(t, sample, shared, { script: loader });
+  const listeners = shared.listeners.length;
+  for (const event of ['pageshow', 'focus', 'visibilitychange']) {
+    const target = event === 'visibilitychange' ? h.d : h.w;
+    shared.data.delete(profileKey);
+    target.dispatchEvent(new h.w.Event(event));
+    assert.ok(!h.rd() || h.rd().parentNode.hidden);
+    h.key('KeyJ');
+    assert.equal(h.get('dialog').open, false);
+    const link = h.d.querySelector('main a');
+    h.d.querySelector('main').append(link);
+    shared.data.set(profileKey, approved);
+    target.dispatchEvent(new h.w.Event(event));
+    assert.equal(link.nextSibling, h.rd().parentNode);
+    assert.equal(h.rd().parentNode.hidden, false);
+    assert.equal(h.d.querySelectorAll(controls).length, 1);
+  }
+  assert.equal(shared.listeners.length, listeners);
+  assert.equal(h.requests.length + h.popups.length, 0);
+});
+
+test('live exclusions between browser dispatches preserve the first file and release unsent parts', async t => {
+  const h = await page(t, archive('files.example', [1,2], ''), liveStorage(), { script: loader });
+  const timeout = h.w.setTimeout.bind(h.w);
+  let next;
+  h.w.setTimeout = (fn, ms, ...args) => ms === 650 ? (next = fn) : timeout(fn, ms, ...args);
+  await unlockPair(h);
+  const doc = h.popups[0].document;
+  const first = doc.querySelector('iframe');
+  assert.equal(first.src, 'https://direct.example/1?sig=abc#part');
+  h.shared.data.set(profileKey, blocked); // No event before the timer.
+  next();
+  await tick();
+  assert.deepEqual([...doc.querySelectorAll('iframe')], [first]);
+  assert.equal(doc.querySelectorAll('a[href]').length, 1);
+  assert.match(doc.querySelector('[role=status]').textContent, /settings|excluded/i);
+  assert.deepEqual(h.shared.data.get(ledgerKey).map(e => e.state), ['accepted']);
+  assert.equal(h.requests.length, 2);
+});
+
+test('live exclusion during OAuth refresh keeps rotated credentials but prevents the pending unlock', async t => {
+  const shared = liveStorage();
+  shared.data.set('rdOauthAccessTokenExpiresAt', 0);
+  shared.data.set('rdOauthClientId', 'fixture');
+  shared.data.set('rdOauthClientSecret', 'fixture-secret');
+  shared.data.set('rdOauthRefreshToken', 'fixture-refresh');
+  const h = await page(t, sample, shared, { script: loader });
+  h.click(h.rd());
+  await wait(175);
+  assert.match(h.requests[0].url, /oauth\/v2\/token/);
+  shared.data.set(profileKey, blocked);
+  h.respond(h.requests[0], JSON.stringify({ access_token: 'fresh', refresh_token: 'rotated', expires_in: 3600 }));
+  await tick();
+  assert.equal(shared.data.get('rdOauthRefreshToken'), 'rotated');
+  assert.equal(shared.data.get('rdOauthAccessToken'), 'fresh');
+  assert.equal(h.requests.length, 1);
+  assert.equal(shared.data.get(ledgerKey).length, 0);
+});
+
+test('live endpoint change during reservation never reroutes a JD send or marks it uncertain', async t => {
+  const shared = liveStorage();
+  const h = await page(t, sample, shared, { script: loader });
+  h.click(h.jd());
+  shared.data.set(profileKey, { ...approved, jdownloaderEndpoint: 'https://jd.invalid/changed' });
+  await wait(170);
+  assert.equal(h.requests.length, 0);
+  assert.equal(shared.data.get(ledgerKey)?.length || 0, 0);
+  h.click(h.rd());
+  await wait(170);
+  assert.match(h.requests[0].url, /unrestrict\/link/);
+  h.respond(h.requests[0], JSON.stringify([{download:'https://direct.example/a'}, {download:'https://direct.example/b'}]));
+  await tick();
+  assert.equal(h.popups[0].document.querySelectorAll('a').length, 2);
+});
+
+test('live exclusion after JD dispatch keeps the actual delivery result and does not retry', async t => {
+  const shared = liveStorage();
+  const h = await page(t, sample, shared, { script: loader });
+  h.click(h.jd());
+  await wait(170);
+  assert.equal(h.requests.length, 1);
+  shared.data.set(profileKey, blocked);
+  h.w.dispatchEvent(new h.w.Event('pageshow'));
+  h.respond(h.requests[0]);
+  await tick();
+  assert.equal(h.requests.length, 1);
+  assert.deepEqual(shared.data.get(ledgerKey).map(e => e.state), ['accepted']);
+  assert.ok(!h.jd() || h.jd().parentNode.hidden);
+});
+
+test('live re-enable during refresh cannot revive the original unlock', async t => {
+  const shared = liveStorage();
+  shared.data.set('rdOauthAccessTokenExpiresAt', 0);
+  shared.data.set('rdOauthClientId', 'fixture');
+  shared.data.set('rdOauthClientSecret', 'fixture-secret');
+  shared.data.set('rdOauthRefreshToken', 'fixture-refresh');
+  const h = await page(t, sample, shared, { script: loader });
+  h.click(h.rd());
+  await wait(175);
+  assert.match(h.requests[0].url, /oauth\/v2\/token/);
+  for (const value of [blocked, approved]) {
+    shared.data.set(profileKey, value);
+    h.w.dispatchEvent(new h.w.Event('focus'));
+  }
+  h.respond(h.requests[0], JSON.stringify({ access_token: 'fresh', refresh_token: 'rotated', expires_in: 3600 }));
+  await tick();
+  assert.equal(h.requests.length, 1);
+  assert.equal(shared.data.get('rdOauthRefreshToken'), 'rotated');
+  assert.equal(shared.data.get(ledgerKey).length, 0);
+  h.click(h.rd());
+  await wait(175);
+  assert.equal(h.requests[1].headers.Authorization, 'Bearer fresh');
+  h.requests[1].onerror();
+  await tick();
+});
+
+test('live re-enable cannot restart a pending device authorization or replace the saved session', async t => {
+  const shared = liveStorage();
+  const h = await page(t, sample, shared, { script: loader });
+  let poll;
+  const timeout = h.w.setTimeout.bind(h.w);
+  h.w.setTimeout = (fn, ms, ...args) => ms === 2000 ? (poll = fn) : timeout(fn, ms, ...args);
+  const connect = h.menus.get('Connect or reconnect Real-Debrid (OAuth)')();
+  h.respond(h.requests[0], JSON.stringify({
+    user_code:'synthetic', verification_url:'https://real-debrid.com/device', device_code:'fixture', expires_in:90, interval:2
+  }));
+  await tick();
+  for (const value of [blocked, approved]) {
+    shared.data.set(profileKey, value);
+    h.w.dispatchEvent(new h.w.Event('pageshow'));
+  }
+  poll();
+  await tick();
+  assert.equal(h.requests.length, 1);
+  await connect;
+  assert.equal(shared.data.get('rdOauthAccessToken'), 'local-test');
+});
+
+test('live endpoint edits and unrelated exclusions leave a local batch in progress', async t => {
+  const shared = liveStorage();
+  const h = await page(t, archive('files.example', [1,2], ''), shared, { script: loader });
+  const timeout = h.w.setTimeout.bind(h.w);
+  h.w.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 650 ? 0 : ms, ...args);
+  h.key('KeyJ');
+  h.click(h.action('Download 2'));
+  await wait(175);
+  shared.data.set(profileKey, { ...approved, jdownloaderEndpoint: 'https://jd.invalid/new', excludedDomains: ['another.example'] });
+  h.w.dispatchEvent(new h.w.Event('focus'));
+  for (const n of [1, 2]) {
+    h.respond(h.requests[n-1], JSON.stringify({download: 'https://direct.example/' + n}));
+    await tick();
+  }
+  await wait(30);
+  assert.deepEqual([...h.popups[0].document.querySelectorAll('iframe')].map(el => el.src),
+    ['https://direct.example/1', 'https://direct.example/2']);
+  assert.deepEqual(shared.data.get(ledgerKey).map(e => e.state), ['accepted', 'accepted']);
+  assert.equal(h.requests.length, 2);
+});
+
+test('live exclusion suppresses a late status alert containing the private hostname', async t => {
+  const shared = liveStorage();
+  const h = await page(t, sample, shared, { script: loader });
+  const status = h.menus.get('Show status and test JDownloader endpoint');
+  const pending = status();
+  assert.equal(h.requests.length, 1);
+  shared.data.set(profileKey, blocked);
+  h.respond(h.requests[0]);
+  await pending;
+  // The fixture treats any alert as a failure, including after an endpoint edit.
+  shared.data.set(profileKey, { ...approved, jdownloaderEndpoint: 'https://jd.invalid/other' });
+  await status();
+  assert.equal(h.requests.length, 1);
 });

@@ -38,19 +38,22 @@ const configuredProfile = {
 };
 
 function runLoader(storageValues = {}, {
-  timers, time = NOW, listeners = [], configured = true, hostname = 'page.invalid', script = loaderSource
+  timers, time = NOW, listeners = [], withoutListener = false, configured = true, hostname = 'page.invalid', script = loaderSource
 } = {}) {
   const storage = storageValues instanceof Map ? storageValues : new Map(Object.entries(storageValues));
   const requests = [];
   const menus = new Map();
   const alerts = [];
   let syntaxChecks = 0;
+  const events = new EventTarget();
+  const document = new EventTarget();
   const context = {
     URL, location: { hostname },
     Function: function (source) { syntaxChecks++; return new Function(source); },
     Date: class extends Date { static now() { return time; } },
     console: { error() {}, info() {}, warn() {} },
     window: {
+      document, addEventListener: events.addEventListener.bind(events),
       alert: message => alerts.push(String(message)),
       setTimeout(callback, delay) {
         assert.equal(delay, 100);
@@ -69,8 +72,12 @@ function runLoader(storageValues = {}, {
     GM_registerMenuCommand: (label, callback) => menus.set(label, callback),
     GM_xmlhttpRequest: request => requests.push(request)
   };
+  if (withoutListener) delete context.GM_addValueChangeListener;
   vm.runInNewContext(script, context, { filename: 'loader.user.js' });
   return {
+    wake(type) {
+      (type === 'visibilitychange' ? document : events).dispatchEvent(new Event(type));
+    },
     menus, alerts, context, requests, storage, syntaxChecks: () => syntaxChecks, advance: ms => { time += ms; },
     checkManually: () => menus.get('Check for shared-core updates now')(),
     runs: () => Array.from(context.__coreRuns || [])
@@ -511,7 +518,7 @@ test('both existing identities use matching native release URLs and equivalent l
     const url = 'https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader' + suffix + '.user.js';
     assert.deepEqual(fields('name'), [name]);
     assert.deepEqual(fields('namespace'), [namespace]);
-    assert.deepEqual(fields('version'), ['1.3.0']);
+    assert.deepEqual(fields('version'), ['1.3.1']);
     assert.deepEqual(fields('updateURL'), [url]);
     assert.deepEqual(fields('downloadURL'), [url]);
     assert.deepEqual(fields('connect'), ['api.github.com', 'api.real-debrid.com']);
@@ -554,7 +561,7 @@ test('explicit configuration survives replacement and normalizes domain boundari
     assert.equal(tab.requests.length, 0);
     assert.equal(tab.context.RD_JD_CONFIG, undefined);
   }
-  const updated = runLoader(h.storage, {configured:false, hostname:'notexample.com', script:loaderSource.replace('1.3.0','1.3.1')});
+  const updated = runLoader(h.storage, {configured:false, hostname:'notexample.com', script:loaderSource.replace('1.3.1','1.3.2')});
   assertRequest(updated.requests[0]);
   assert.equal(updated.context.RD_JD_CONFIG.jdownloaderEndpoint, configuredProfile.jdownloaderEndpoint);
   assert.ok(Object.isFrozen(updated.context.RD_JD_CONFIG.excludedDomains));
@@ -620,6 +627,133 @@ test('cached builds cannot accidentally redirect JD, pass OAuth to JD or submit 
   submit(url);
   assert.equal(blocked,6);
   assert.equal(h.requests.length,1);
-  h.context.send({method:'GET',url:'https://api.real-debrid.com/rest/1.0/hosts/domains'});
-  assert.equal(h.requests.length,2);
+  const discovery = { method:'GET', url:'https://api.real-debrid.com/rest/1.0/hosts/domains', onerror(){ blocked++; } };
+  h.context.send(discovery);
+  assert.equal(blocked, 7);
+  assert.equal(h.requests.length, 1);
+  h.storage.set(PROFILE, configuredProfile);
+  h.context.send(discovery);
+  assert.equal(h.requests.length, 2);
+});
+
+const excludedProfile = { ...configuredProfile, excludedDomains: ['page.invalid'] };
+const movedProfile = { ...configuredProfile, authorizedHost: 'new.invalid', jdownloaderEndpoint: 'https://new.invalid/add' };
+
+test('live profile blocks all new API calls and old core menus even without a storage event', () => {
+  const source = core() + `
+    globalThis.send = GM_xmlhttpRequest;
+    GM_registerMenuCommand('fixture', () => { globalThis.used = true; });`;
+  const h = runLoader({ [PROFILE]: configuredProfile, [STORAGE.lastAttempt]: NOW, [STORAGE.source]: source },
+    { configured: false, hostname: 'child.page.invalid.' });
+  let rejected = 0;
+  const send = url => h.context.send({ method: 'POST', url, onerror() { rejected++; } });
+  for (const value of [excludedProfile, null, { ...configuredProfile, authorizedHost: '*' }]) {
+    h.storage.set(PROFILE, value);
+    h.menus.get('fixture')();
+    h.checkManually();
+    send('https://api.real-debrid.com/oauth/v2/token');
+    send('https://api.real-debrid.com/rest/1.0/unrestrict/link');
+    send(configuredProfile.jdownloaderEndpoint);
+  }
+  assert.equal(h.context.used, undefined);
+  assert.equal(h.requests.length, 0);
+  assert.equal(rejected, 9);
+  h.storage.set(PROFILE, movedProfile);
+  send(configuredProfile.jdownloaderEndpoint);
+  send(movedProfile.jdownloaderEndpoint);
+  send('https://api.real-debrid.com/rest/1.0/unrestrict/link');
+  assert.equal(rejected, 11);
+  assert.equal(h.requests.length, 1);
+  assert.equal(new URL(h.requests[0].url).hostname, 'api.real-debrid.com');
+});
+
+test('exclusion during the lease delay cancels the check without advancing the retry clock', () => {
+  const timers = [];
+  const h = runLoader({ [PROFILE]: configuredProfile }, { timers });
+  h.storage.set(PROFILE, excludedProfile);
+  timers.shift()();
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.storage.has(STORAGE.lastAttempt), false);
+  assert.equal(h.storage.has(STORAGE.lease), false);
+  assertRequest(runLoader(h.storage, { hostname: 'other.invalid' }).requests[0]);
+});
+
+test('a cold response can populate the shared cache but cannot start or quarantine an excluded build', () => {
+  const listeners = [];
+  const owner = runLoader({ [PROFILE]: configuredProfile }, { listeners });
+  const peer = runLoader(owner.storage, { listeners, hostname: 'other.invalid' });
+  owner.storage.set(PROFILE, excludedProfile);
+  respond(owner.requests[0], core());
+  assert.deepEqual(owner.runs(), []);
+  assert.deepEqual(peer.runs(), ['7.2.1']);
+  assert.equal(owner.storage.has(STORAGE.lease), false);
+  assert.equal(owner.storage.get(STORAGE.status).failedVersion, undefined);
+  const cold = runLoader({ [PROFILE]: configuredProfile, [STORAGE.backup]: core() });
+  cold.storage.set(PROFILE, null);
+  respond(cold.requests[0], core('7.4.1') + '\nthrow Error("must not run");');
+  assert.deepEqual(cold.runs(), []);
+  assert.equal(cold.storage.has(STORAGE.started), false);
+  assert.equal(cold.storage.get(STORAGE.backup), core());
+  assert.equal(cold.storage.get(STORAGE.status).failedVersion, undefined);
+});
+
+test('initial download and waiting peers use the last approved profile at execution', () => {
+  const listeners = [];
+  const a = runLoader({ [PROFILE]: configuredProfile }, { listeners });
+  const b = runLoader(a.storage, { listeners });
+  const c = runLoader(a.storage, { listeners, hostname: 'example.com' });
+  a.storage.set(PROFILE, movedProfile);
+  respond(a.requests[0], core());
+  for (const h of [a, b]) {
+    assert.deepEqual(h.runs(), ['7.2.1']);
+    assert.equal(h.context.__configSeen.jdownloaderEndpoint, movedProfile.jdownloaderEndpoint);
+  }
+  assert.deepEqual(c.runs(), [], 'an initially excluded page never opts itself in');
+});
+
+test('cold waiters recheck the current profile on status and recover a missed startup once on return', () => {
+  for (const event of ['focus', 'pageshow', 'visibilitychange']) {
+    const listeners = [];
+    const owner = runLoader({ [PROFILE]: configuredProfile }, { listeners, hostname: 'other.invalid' });
+    const waiting = runLoader(owner.storage, { listeners });
+    owner.storage.set(PROFILE, excludedProfile);
+    respond(owner.requests[0], core());
+    assert.deepEqual(waiting.runs(), []);
+    owner.storage.set(PROFILE, movedProfile);
+    waiting.context.window.document.hidden = true;
+    waiting.wake('visibilitychange');
+    assert.deepEqual(waiting.runs(), []);
+    waiting.context.window.document.hidden = false;
+    waiting.wake(event);
+    waiting.wake('pageshow');
+    assert.deepEqual(waiting.runs(), ['7.2.1']);
+    assert.equal(waiting.context.__configSeen.jdownloaderEndpoint, movedProfile.jdownloaderEndpoint);
+    assert.equal(waiting.requests.length, 0);
+  }
+});
+
+test('an older open configuration dialog cannot undo a newer exclusion', () => {
+  const h = runLoader({ [PROFILE]: configuredProfile, [STORAGE.lastAttempt]: NOW });
+  h.context.window.prompt = (_text, initial) => initial;
+  h.context.window.confirm = () => { h.storage.set(PROFILE, excludedProfile); return true; };
+  h.menus.get(setup)();
+  assert.equal(h.storage.get(PROFILE), excludedProfile);
+  assert.match(h.alerts.at(-1), /changed/i);
+});
+
+test('live startup recovers a missed cache fill once for both identities without a value listener', () => {
+  const compat = fs.readFileSync(path.join(__dirname, '..', 'real-debrid-jdownloader-loader.example.user.js'), 'utf8');
+  for (const script of [loaderSource, compat]) {
+    const h = runLoader({ [PROFILE]: configuredProfile, [STORAGE.lastAttempt]: NOW }, { script, withoutListener: true });
+    h.storage.set(STORAGE.source, core());
+    h.storage.set(PROFILE, excludedProfile);
+    h.wake('pageshow');
+    assert.deepEqual(h.runs(), []);
+    h.storage.set(PROFILE, movedProfile);
+    h.wake('focus');
+    h.wake('pageshow');
+    assert.deepEqual(h.runs(), ['7.2.1']);
+    assert.equal(h.context.__configSeen.jdownloaderEndpoint, movedProfile.jdownloaderEndpoint);
+    assert.equal(h.requests.length, 0);
+  }
 });
