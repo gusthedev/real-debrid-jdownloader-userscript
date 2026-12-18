@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.7.2
+// @version      7.7.3
 // @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '7.7.2';
+  const CORE_VERSION = '7.7.3';
   const loader = globalThis.RD_JD_LOADER;
   const RD_API_BASE = 'https://api.real-debrid.com/rest/1.0';
   const RD_OAUTH_BASE = 'https://api.real-debrid.com/oauth/v2';
@@ -436,14 +436,21 @@
     }
   }
 
+  function assertDeviceAuthorizationActive(deadline) {
+    if (Date.now() >= deadline) {
+      throw new RequestError('Real-Debrid authorization expired before it was completed.');
+    }
+  }
+
   async function pollForOAuthCredentials(authorization, generation, popup, access, deadline) {
     const deviceCode = String(authorization.device_code || '');
     let interval = Math.max(Number(authorization.interval) || 5, 2) * 1000;
     let transientFailures = 0;
 
-    while (Date.now() < deadline) {
+    while (true) {
+      assertDeviceAuthorizationActive(deadline);
       await delay(interval);
-      if (Date.now() >= deadline) break;
+      assertDeviceAuthorizationActive(deadline);
       assertPageAccess(access);
       if (popup?.closed) throw new RequestError('Real-Debrid authorization cancelled.');
       assertCurrentOAuthOperation(generation);
@@ -469,7 +476,6 @@
         if (transientFailures >= 3) throw error;
       }
     }
-    throw new RequestError('Real-Debrid authorization expired before it was completed.');
   }
 
   async function runOAuthConnection(popup, generation) {
@@ -493,6 +499,9 @@
     const credentials = await pollForOAuthCredentials(authorization, generation, popup, access, deadline);
     assertPageAccess(access);
     assertCurrentOAuthOperation(generation);
+    // Either response can arrive after the device code expires, even if the
+    // request started in time. Never exchange or persist a late response.
+    assertDeviceAuthorizationActive(deadline);
     const tokens = await postOAuthToken({
       client_id: credentials.clientId,
       client_secret: credentials.clientSecret,
@@ -502,6 +511,7 @@
     assertCurrentOAuthOperation(generation);
     if (popup?.closed) throw new RequestError('Real-Debrid authorization cancelled.');
     assertPageAccess(access);
+    assertDeviceAuthorizationActive(deadline);
     const accessToken = saveOAuthSession(credentials, tokens);
     // Only a completed device login changes identity. Refreshes retain it.
     GM_setValue(STORAGE.oauthGeneration, operationId());

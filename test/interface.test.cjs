@@ -226,7 +226,7 @@ test('loader and core show pending, checked and rolled-back builds live in Setti
     assert.match(tab.get('section').textContent, /Last successful check pending/);
     assert.equal(tab.requests.length, 0);
   }
-  assert.equal(shared.data.get(prefix + 'started.v1'), '7.7.2');
+  assert.equal(shared.data.get(prefix + 'started.v1'), '7.7.3');
   // Trigger the hourly check in a third page. No live repository or network.
   shared.data.set(prefix + 'lastAttempt.v1', 0);
   const c = await page(t, sample, shared, { script: loader });
@@ -235,19 +235,19 @@ test('loader and core show pending, checked and rolled-back builds live in Setti
   assert.match(c.requests[0].url, /^https:\/\/api\.github\.com\//);
   c.key('KeyJ');
   c.click(c.action('Settings'));
-  const broken = source.replaceAll('7.7.2', '7.7.3').replace(/^  startObserver\(\);$/m, '  throw Error("observer failure");');
+  const broken = source.replaceAll('7.7.3', '7.7.4').replace(/^  startObserver\(\);$/m, '  throw Error("observer failure");');
   c.respond(c.requests[0], broken);
   for (const tab of [a, b, c]) {
     const text = tab.get('section').textContent;
-    assert.match(text, /Active version 7\.7\.2/);
-    assert.match(text, /Available version 7\.7\.3 · Reload to use it/);
+    assert.match(text, /Active version 7\.7\.3/);
+    assert.match(text, /Available version 7\.7\.4 · Reload to use it/);
     assert.ok(text.includes('Last successful check ' + new Date(shared.data.get(prefix + 'status.v1').lastSuccess).toLocaleString()));
     assert.equal(tab.d.querySelectorAll(controls).length, 1);
   }
   const failed = await page(t, sample, shared, { script: loader });
   assert.equal(failed.d.querySelectorAll(controls).length, 0);
   assert.equal(shared.data.get(prefix + 'source.v1'), source);
-  assert.match(a.get('section').textContent, /Rolled back after 7\.7\.3 failed to start/);
+  assert.match(a.get('section').textContent, /Rolled back after 7\.7\.4 failed to start/);
   assert.doesNotMatch(a.get('section').textContent, /Reload to use it/);
   const next = await page(t, sample, shared, { script: loader });
   assert.equal(next.d.querySelectorAll(controls).length, 1);
@@ -295,7 +295,7 @@ test('excluded pages and a host discovery outage do not reject an update', async
   h.requests[0].onerror({});
   await tick();
   assert.equal(shared.data.get('rdJdLoader.sharedCore.source.v1'), source);
-  assert.equal(shared.data.get('rdJdLoader.sharedCore.started.v1'), '7.7.2');
+  assert.equal(shared.data.get('rdJdLoader.sharedCore.started.v1'), '7.7.3');
   assert.equal(shared.data.has('rdJdLoader.sharedCore.status.v1'), false);
 });
 
@@ -307,7 +307,7 @@ test('keyboard navigation, display preferences, diagnostics and focus return', a
   h.key('KeyJ');
   assert.equal(h.get('dialog').open, true);
   h.click(h.action('Settings'));
-  assert.match(h.get('section').textContent, /Shared core · Active version 7\.7\.2/);
+  assert.match(h.get('section').textContent, /Shared core · Active version 7\.7\.3/);
   assert.match(h.get('section').textContent, /local loader to 1\.2\.0/);
   const setMode = mode => {
     const select = h.get('section select');
@@ -1530,4 +1530,32 @@ test('OAuth with blocked popups preserves the session on cancel, invalid URL, ex
     assert.equal(h.get('dialog').open, mode !== 'excluded');
     if (mode !== 'excluded') assert.equal(h.get('.inline').getAttribute('role'), 'alert');
   }
+});
+
+test('device expiry: late token after a blocked popup leaves the original session intact', async t => {
+  const shared = liveStorage();
+  const h = await page(t, sample, shared, { script: loader });
+  let now = Date.now(), poll;
+  h.w.Date.now = () => now;
+  const timeout = h.w.setTimeout.bind(h.w);
+  h.w.setTimeout = (fn, ms, ...args) => ms === 2000 ? (poll = fn) : timeout(fn, ms, ...args);
+  h.w.open = () => null;
+  h.w.prompt = () => 'OK';
+  h.menus.get(oauthMenu)();
+  h.click(h.action('Connect'));
+  h.respond(h.requests[0], JSON.stringify(deviceReply));
+  await tick();
+  now += deviceReply.expires_in * 1000 - 500;
+  poll();
+  await tick();
+  h.respond(h.requests[1], JSON.stringify({ client_id: 'fixture-id', client_secret: 'fixture-secret' }));
+  await tick();
+  assert.match(h.requests[2].url, /oauth\/v2\/token/);
+  now += 501;
+  h.respond(h.requests[2], JSON.stringify({ access_token: 'late', refresh_token: 'late-refresh', expires_in: 3600 }));
+  await tick();
+  assert.equal(shared.data.get('rdOauthAccessToken'), 'local-test');
+  assert.equal(shared.data.has('rdOauthClientSecret'), false);
+  assert.equal(h.get('.inline').getAttribute('role'), 'alert');
+  assert.equal(h.requests.length, 3);
 });

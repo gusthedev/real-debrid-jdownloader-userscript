@@ -1910,3 +1910,88 @@ test('an aborted request releases the shared host request and permits recovery',
   await refresh;
   assert.deepEqual(Array.from(storedHosts(h)), ['files.example']);
 });
+
+// The device fixture grants 600 seconds. Move only the VM clock, with each
+// in-flight response less than a second after its request. No real waits.
+function expiryFixture(extra = {}) {
+  const timers = [];
+  const options = { now: Date.now(), setTimeout: fn => timers.push(fn), requestHandler() {}, ...extra };
+  const deadline = options.now + 600_000;
+  const h = createHarness(options);
+  const at = offset => { options.now = deadline + offset; };
+  const runPoll = async offset => {
+    at(offset);
+    assert.equal(timers.length, 1);
+    timers.shift()();
+    await settle();
+  };
+  return { h, at, runPoll };
+}
+
+for (const stage of ['poll timer', 'credentials', 'token']) {
+  for (const offset of [-1, 0, 1]) {
+    test(`device expiry: ${stage} at deadline ${offset} ms`, async () => {
+      const { h, at, runPoll } = expiryFixture({
+        storage: { ...oauthSession(true), rdOauthSessionGeneration: 'saved-generation' }
+      });
+      const saved = new Map(h.storage);
+      const connection = h.menuCommands.get(connectCommand)();
+      respondToDeviceAuthorization(await pendingRequest(h, '/device/code'));
+      await settle();
+      await runPoll(stage === 'poll timer' ? offset : -800);
+      const valid = offset < 0;
+      if (stage !== 'poll timer' || valid) {
+        const credentials = await pendingRequest(h, '/device/credentials');
+        at(stage === 'token' ? -400 : offset);
+        respondToDeviceAuthorization(credentials);
+        await settle();
+      }
+      if (stage === 'token' || valid) {
+        const token = await pendingRequest(h, '/token');
+        at(offset);
+        respondToDeviceAuthorization(token);
+      }
+      const expectedRequests = valid ? 3 : { 'poll timer': 1, credentials: 2, token: 3 }[stage];
+      assert.equal(h.requests.length, expectedRequests, 'expired authorization must not advance');
+      await connection;
+      assert.equal(h.popups[0].closed, true);
+      if (valid) {
+        assert.equal(h.storage.get('rdOauthAccessToken'), 'new-access-token');
+        assert.notEqual(h.storage.get('rdOauthSessionGeneration'), 'saved-generation');
+        assert.match(h.alerts.at(-1), /connected successfully/);
+      } else {
+        assert.deepEqual(h.storage, saved, 'expired authorization must not replace the prior session');
+        assert.equal(h.storageWrites.filter(({ key }) => key.startsWith('rdOauth')).length, 0);
+        assert.match(h.alerts.at(-1), /expired/i);
+        assert.ok(!h.alerts.some(message => message.includes('connected successfully')));
+      }
+    });
+  }
+}
+
+test('device expiry: late token cannot unlock a file or prevent a fresh login', async () => {
+  const link = createAnchorWrapper('https://files.example/item');
+  const { h, at, runPoll } = expiryFixture({ links: [link] });
+  await settle();
+  await clickRealDebrid(link);
+  respondToDeviceAuthorization(await pendingRequest(h, '/device/code'));
+  await settle();
+  await runPoll(-800);
+  respondToDeviceAuthorization(await pendingRequest(h, '/device/credentials'));
+  const late = await pendingRequest(h, '/token');
+  at(1);
+  respondToDeviceAuthorization(late);
+  await settle();
+  assert.equal(h.requests.some(r => r.url.includes('/unrestrict/link')), false);
+  assertDisconnected(h);
+  assert.equal(h.storage.has('rdOauthSessionGeneration'), false);
+  assert.equal(h.popups[0].closed, true);
+  const retry = h.menuCommands.get(connectCommand)();
+  respondToDeviceAuthorization(await pendingRequest(h, '/device/code', 1));
+  await settle();
+  await runPoll(2001);
+  respondToDeviceAuthorization(await pendingRequest(h, '/device/credentials', 1));
+  respondToDeviceAuthorization(await pendingRequest(h, '/token', 1));
+  await retry;
+  assert.equal(h.storage.get('rdOauthAccessToken'), 'new-access-token');
+});
