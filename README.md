@@ -2,7 +2,7 @@
 
 This repository contains the shared, endpoint-free core for a Tampermonkey userscript that adds Real-Debrid and JDownloader buttons beside supported host links. JDownloader success is shown only after its configured endpoint returns HTTP 2xx and the Flash interface reports `success`.
 
-## Downloading with shared core 7.7.5
+## Downloading with shared core 7.7.6
 
 **Download** unlocks the link with Real-Debrid and opens it locally. **Send to JD** sends the original supported URL to JDownloader. Each destination tracks its own results. A JDownloader send never prevents a local download.
 
@@ -17,7 +17,7 @@ Open **Page links** with the link count at the bottom of a page, the Tampermonke
 - **Local batches** use one results tab. Keep it and the original page open. Confirm **Download 14** once to unlock and request all 14 files in order. If a source link changes or disappears, a reservation lapses, or another tab takes over, the queue stops before the next download. Recheck the list before resuming. Review **Page links** before continuing. Allow downloads if your browser asks. Check the browser’s Downloads list to verify saves. The script can only track requests.
 - **Resume** appears on the original page for interrupted groups. If you close the results tab or use **Stop remaining requests**, choose **Resume** beside the host to request just the unlocked files still waiting. This works for ordinary selections as well as complete archives. The links stay in memory until you leave the page and may expire. **Files** reopens available results without another unlock. Using **Download all locally** or choosing individual results in **Files** updates the remaining list and protects a completed source against repeats. A previously requested file can still be opened directly if the browser blocked it. Use **Reset** if you need a fresh link.
 - **History** shows recent actions on this page (up to 100 timestamped entries) and links still protected against duplicates, including after a reload. **Files** reopens available results held in page memory. **Retry** retries a rejected request.
-- **Settings** lets you choose full, compact or hidden controls for this hostname. Reopen hidden controls from the menu. Check the active core, host synchronization, local OAuth status and JDownloader connectivity here. The test sends an empty URL list.
+- **Settings** lets you choose full, compact or hidden controls for this hostname. Reopen hidden controls from the menu. Check the loader and core versions, host synchronization, local OAuth status and JDownloader connectivity here. The test sends an empty URL list.
 
 ### Downloading again
 
@@ -59,7 +59,7 @@ Install the [standard loader](https://raw.githubusercontent.com/gusthedev/real-d
 
 ## Changes in open tabs
 
-Reload older tabs once to run **loader 1.3.3 and core 7.7.5** together. The loader guards API requests even with a cached older core. The new core also guards browser downloads, pending actions and controls. Both loader identities keep their existing settings and OAuth sessions.
+Reload older tabs once to run **loader 1.3.3 and core 7.7.6** together. The loader guards API requests even with a cached older core. The new core also guards browser downloads, pending actions and controls. Both loader identities keep their existing settings and OAuth sessions.
 
 - Adding an exclusion hides the controls and stops new requests on the domain and its subdomains as soon as the change is visible to that tab. A missing or invalid profile also blocks requests. The loader checks storage before starting the core and before sending requests. It rechecks on settings notifications, page restoration, focus and return to a visible tab. There is no polling.
 - Downloads already handed to the browser or JDownloader continue. An outstanding token refresh can save rotated credentials. An update already in flight can populate the shared cache without starting the core on an excluded page. Excluding a page cannot retract links already revealed.
@@ -75,7 +75,7 @@ Tampermonkey checks the loader's `@updateURL` and downloads higher versions from
 After the first successful download, the loader starts the cached core immediately, even when GitHub is offline. Pairing, unlocking links and sending to JDownloader still require access to their respective services. The first eligible page load after **one hour** checks `main` through GitHub's Contents API. Without a cached core, the retry interval is five minutes. Idle tabs never poll. **Check for shared-core updates now** bypasses the interval and revalidates the stored ETag. The repository is a trusted source of executable code. Review changes and protect the GitHub account with strong authentication.
 
 - Tabs in one installation share a short reservation and recheck it after 100 ms before requesting an update. The reservation expires after 20 seconds if a tab disappears. Coordination is best effort because Tampermonkey storage can propagate late. Separate browsers and profiles check independently.
-- **Settings** shows the active version in this tab, the available version cached for the next page load, and the local time of the last successful check. Only a validated download or a 304 with a usable cache advances that time. A new version never replaces a running tab's controls or interrupts its downloads.
+- Press **Option/Alt + Shift + J** and open **Settings** to see the loader and active core running in this tab. The loader version comes from Tampermonkey and shows as **unknown** if unavailable. **Available core** shows the version cached for the next page load. Only a validated download or a 304 with a usable cache advances the last successful check time. A new version never replaces a running tab's controls or interrupts its downloads.
 - The loader validates metadata, semantic version and syntax before replacing its only cached core. A failed check or invalid response leaves the existing copy intact. A damaged cache requires a fresh download.
 - If startup throws, the loader avoids a second start on that page. It removes the failing cached source and ETag if they are still current and saves a short build fingerprint. Automatic checks skip the same failing response. A different valid build can recover on the next eligible check. Until then, offline startup is unavailable. For a one-time retry after a temporary failure, choose **Check for shared-core updates now**, confirm the retry and reload. No backup source is stored.
 
