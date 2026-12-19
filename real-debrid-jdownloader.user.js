@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.7.6
+// @version      7.7.7
 // @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,10 +24,11 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '7.7.6';
+  const CORE_VERSION = '7.7.7';
   const loader = globalThis.RD_JD_LOADER;
   // Tampermonkey runs the loader, which evaluates this core in the same scope.
-  const loaderVersion = typeof GM_info !== 'undefined' && GM_info?.script?.version;
+  const script = typeof GM_info !== 'undefined' && GM_info?.script;
+  const loaderVersion = typeof script?.version === 'string' && script.version;
   const RD_API_BASE = 'https://api.real-debrid.com/rest/1.0';
   const RD_OAUTH_BASE = 'https://api.real-debrid.com/oauth/v2';
   const RD_PUBLIC_CLIENT_ID = 'X245A4XAIBGVM';
@@ -60,6 +61,7 @@
   }
 
   const STORAGE = Object.freeze({
+    loaderRelease: 'rdJd.loaderRelease.v1',
     hostsState: 'rdSupportedHostsStateV1',
     hosts: 'rdHosts',
     hostsUpdated: 'rdHostsUpdated',
@@ -1919,6 +1921,48 @@
     return box;
   }
 
+  // Only share stable loader releases actually seen in this installation.
+  function loaderRelease(info) {
+    const version = info?.version;
+    if (typeof version !== 'string' || !/^(?:0|[1-9]\d{0,14})(?:\.(?:0|[1-9]\d{0,14})){2}$/.test(version)) return null;
+    const stamp = info.lastModified;
+    return { version, lastModified: Number.isSafeInteger(stamp) && stamp > 0 ? stamp : 0 };
+  }
+
+  const runningLoader = loaderRelease(script);
+
+  function compareVersions(a, b) {
+    if (a.version === b.version) return 0;
+    const left = a.version.split('.').map(Number);
+    const right = b.version.split('.').map(Number);
+    return left[0] - right[0] || left[1] - right[1] || left[2] - right[2];
+  }
+
+  function readLoaderRelease() {
+    return loaderRelease(GM_getValue(STORAGE.loaderRelease, null));
+  }
+
+  function compareInstallations(a, b) {
+    // A later install can be a downgrade. When dates are missing or tied,
+    // prefer the higher version, then the record with a known timestamp.
+    const byDate = a.lastModified - b.lastModified;
+    if (a.lastModified && b.lastModified && byDate) return byDate;
+    return compareVersions(a, b) || byDate;
+  }
+
+  function refreshLoaderNotice() {
+    if (!runningLoader || !panel.dialog.open || panel.view !== 'settings') return;
+    let notice = '';
+    try {
+      const saved = readLoaderRelease();
+      if (saved && (!saved.lastModified || saved.lastModified >= runningLoader.lastModified) &&
+          compareVersions(saved, runningLoader) > 0) {
+        notice = 'Loader ' + saved.version + ' installed · Reload this tab to use it.';
+      }
+    } catch { /* The version hint is optional when storage is unavailable. */ }
+    if (panel.loaderNotice.textContent !== notice) panel.loaderNotice.textContent = notice;
+  }
+
   function preferences(body) {
     const site = element('label', 'row');
     const select = element('select');
@@ -1967,6 +2011,10 @@
       (typeof GM_addValueChangeListener === 'function' ? 'Live host sync on' : 'Live sync unavailable. Update your loader.') +
       (canShare ? ' · Temporary duplicate checks on' : ' · Duplicate checks in this tab only'));
     const detail = text => updates.append(element('span', 'sub', text));
+    panel.loaderNotice = element('span', 'sub warn');
+    panel.loaderNotice.setAttribute('role', 'status');
+    updates.append(panel.loaderNotice);
+    refreshLoaderNotice();
     if (status) {
       const pending = status.available && status.available !== CORE_VERSION;
       detail('Available core ' + (status.available || 'unknown') + (pending ? ' · Reload to use it' : ''));
@@ -2513,6 +2561,21 @@
     loader?.onStatusChange?.(() => {
       if (dialog.open && panel.view === 'settings') refreshPanel();
     });
+    if (runningLoader) {
+      try {
+        const saved = readLoaderRelease();
+        if (!saved || compareInstallations(runningLoader, saved) > 0) {
+          GM_setValue(STORAGE.loaderRelease, runningLoader);
+        }
+        if (typeof GM_addValueChangeListener === 'function') {
+          GM_addValueChangeListener(STORAGE.loaderRelease, refreshLoaderNotice);
+        }
+      } catch { /* Keep the controls usable if version sharing fails. */ }
+      window.addEventListener('focus', refreshLoaderNotice);
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) refreshLoaderNotice();
+      });
+    }
     if (typeof GM_addValueChangeListener === 'function') {
       GM_addValueChangeListener(STORAGE.oauthGeneration, () => {
         const generation = currentOAuthGeneration();
