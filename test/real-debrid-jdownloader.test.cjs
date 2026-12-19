@@ -1908,7 +1908,7 @@ test('an aborted request releases the shared host request and permits recovery',
 
 // The device fixture grants 600 seconds. Move only the VM clock, with each
 // in-flight response less than a second after its request. No real waits.
-function expiryFixture(extra = {}) {
+function expiryFixture(extra) {
   const timers = [];
   const options = { now: Date.now(), setTimeout: fn => timers.push(fn), requestHandler() {}, ...extra };
   const deadline = options.now + 600_000;

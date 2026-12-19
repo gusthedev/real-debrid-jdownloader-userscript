@@ -214,6 +214,11 @@ test('304 without a valid cache fails instead of claiming an unknown version is 
 const invalidCores = [
   ['non-string source', { damaged: true }],
   ['syntax error', core() + '\nif ('],
+  ['top-level return', core() + '\nreturn;'],
+  ['strict syntax', core() + '\nwith ({}) {}'],
+  ['name outside header', core().replace('Real-Debrid OAuth + JDownloader (Shared Core)', 'Other') +
+    '\n// @name         Real-Debrid OAuth + JDownloader (Shared Core)'],
+  ['duplicate namespace', core().replace('// ==/UserScript==', '// @namespace other\n// ==/UserScript==')],
   ['wrong identity', core().replace('shared.real-debrid.jdownloader', 'other.namespace')],
   ['missing', core().replace('// @version      7.2.1\n', '')],
   ['empty', core('')],
@@ -461,7 +466,7 @@ test('both existing identities use matching native release URLs and equivalent l
     const url = 'https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader' + suffix + '.user.js';
     assert.deepEqual(fields('name'), [name]);
     assert.deepEqual(fields('namespace'), [namespace]);
-    assert.deepEqual(fields('version'), ['1.3.2']);
+    assert.deepEqual(fields('version'), ['1.3.3']);
     assert.deepEqual(fields('updateURL'), [url]);
     assert.deepEqual(fields('downloadURL'), [url]);
     assert.deepEqual(fields('connect'), ['api.github.com', 'api.real-debrid.com']);
@@ -504,7 +509,7 @@ test('explicit configuration survives replacement and normalizes domain boundari
     assert.equal(tab.requests.length, 0);
     assert.equal(tab.context.RD_JD_CONFIG, undefined);
   }
-  const updated = runLoader(h.storage, {configured:false, hostname:'notexample.com', script:loaderSource.replace('1.3.2','1.3.3')});
+  const updated = runLoader(h.storage, {configured:false, hostname:'notexample.com', script:loaderSource.replace('1.3.3','1.3.4')});
   assertRequest(updated.requests[0]);
   respond(updated.requests[0], core());
   assert.equal(updated.context.RD_JD_CONFIG.jdownloaderEndpoint, configuredProfile.jdownloaderEndpoint);
@@ -700,4 +705,47 @@ test('live startup recovers a missed cache fill once for both identities without
     assert.equal(h.context.runs[0].config.jdownloaderEndpoint, movedProfile.jdownloaderEndpoint);
     assert.equal(h.requests.length, 0);
   }
+});
+
+test('a throwing core is removed once and an identical automatic download cannot re-arm it', () => {
+  const failed = core() + '\nthrow Error("partial");';
+  const h = runLoader({ [STORAGE.source]: failed, [STORAGE.etag]: '"bad"', [STORAGE.lastAttempt]: NOW });
+  assert.deepEqual(h.runs(), ['7.2.1']);
+  for (const key of [STORAGE.source, STORAGE.etag]) assert.equal(h.storage.has(key), false);
+  assert.equal(h.storage.get(STORAGE.status).available, '');
+  assert.equal(h.requests.length, 0);
+  const fresh = runLoader(h.storage, {time:NOW + FIVE_MINUTES});
+  assert.deepEqual(fresh.runs(), []);
+  assertRequest(fresh.requests[0]);
+  respond(fresh.requests[0], failed);
+  fresh.wake('focus');
+  assert.deepEqual(fresh.runs(), []);
+  assert.equal(h.storage.has(STORAGE.source), false);
+  const next = runLoader(h.storage, {time:NOW + FIVE_MINUTES * 2});
+  respond(next.requests[0], core());
+  assert.deepEqual(next.runs(), ['7.2.1'], 'changed bytes recover even with the same version');
+  assert.equal(h.storage.get(STORAGE.status).blockedBuild, undefined);
+});
+
+test('cold startup failure requires explicit consent to retry the same build manually', () => {
+  const failed = core() + '\nthrow Error("partial");';
+  const h = runLoader();
+  respond(h.requests[0], failed);
+  assert.equal(h.storage.has(STORAGE.source), false);
+  for (const allow of [false, true]) {
+    h.context.window.confirm = () => allow;
+    h.checkManually();
+    respond(h.requests.at(-1), failed);
+    assert.equal(h.storage.has(STORAGE.source), allow);
+    assert.deepEqual(h.runs(), ['7.2.1']);
+  }
+});
+
+test('startup failure cannot discard a replacement installed during execution', () => {
+  const replacement = core('8.0.1');
+  const failed = core() + '\nGM_setValue(' + JSON.stringify(STORAGE.source) + ',' +
+    JSON.stringify(replacement) + '); throw Error("partial");';
+  const h = runLoader({[STORAGE.source]:failed, [STORAGE.lastAttempt]:NOW});
+  assert.equal(h.storage.get(STORAGE.source), replacement);
+  assert.deepEqual(runLoader(h.storage).runs(), ['8.0.1']);
 });

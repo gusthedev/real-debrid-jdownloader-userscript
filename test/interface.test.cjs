@@ -17,6 +17,19 @@ const storage = () => ({
   listeners: []
 });
 
+function holdDelay(h, delay) {
+  const timeout = h.w.setTimeout.bind(h.w);
+  let resume;
+  h.w.setTimeout = (fn, ms, ...args) => ms === delay ? (resume = fn) : timeout(fn, ms, ...args);
+  return async () => {
+    assert.ok(resume);
+    const step = resume;
+    resume = null;
+    step();
+    await tick();
+  };
+}
+
 async function page(t, markup = sample, shared = storage(), { crypto = webcrypto, script = source } = {}) {
   const dom = new JSDOM('<main>' + markup + '</main>', {
     url: 'https://page.example/library', runScripts: 'outside-only', pretendToBeVisual: true
@@ -65,6 +78,11 @@ async function page(t, markup = sample, shared = storage(), { crypto = webcrypto
     alert(text) { errors.push(text); },
     open() {
       const popup = new JSDOM('').window;
+      const listen = popup.EventTarget.prototype.addEventListener;
+      popup.EventTarget.prototype.addEventListener = function (kind, listener, options) {
+        if (kind === 'click') clicks.set(this, listener);
+        return listen.call(this, kind, listener, options);
+      };
       popups.push(popup);
       return popup;
     }
@@ -326,9 +344,7 @@ test('keyboard navigation, display preferences, diagnostics and focus return', a
 });
 
 test('multiple results retain filenames, size and safe destinations and can be reopened without unlocking twice', async t => {
-  const shared = storage();
-  shared.data.set('rdOauthAccessToken', 'test-only');
-  shared.data.set('rdOauthAccessTokenExpiresAt', Date.now()+600000);
+  const shared = localStorageFixture();
   const h = await page(t, sample, shared);
   h.click(h.rd());
   await wait(180);
@@ -598,10 +614,7 @@ test('volume groups skip hidden links and warn when another mirror has more part
 });
 
 test('local is the default and a single mirror uses one tab, ordered files and zero JD requests', async t => {
-  const shared = storage();
-  shared.data.set('rdHosts', ['one.example', 'two.example']);
-  shared.data.set('rdOauthAccessToken', 'local-test');
-  shared.data.set('rdOauthAccessTokenExpiresAt', Date.now() + 600000);
+  const shared = localStorageFixture(['one.example','two.example']);
   const h = await page(t, archive('one.example', [3,1,2], '.html') + archive('two.example', [1,2,3], ''), shared);
   h.key('KeyJ');
   assert.equal(h.get('.destination select').value, 'local');
@@ -786,20 +799,14 @@ test('changing a source URL between local download requests stops the batch and 
   const [first, second] = h.d.querySelectorAll('main a');
   const original = second.href;
   // Hold only the gap between dispatches so the edit cannot race a timer.
-  const timeout = h.w.setTimeout.bind(h.w);
-  let next;
-  h.w.setTimeout = (fn, ms, ...args) => {
-    if (ms === 650) { next = fn; return; }
-    return timeout(fn, ms, ...args);
-  };
+  const next = holdDelay(h, 650);
   await unlockPair(h);
   const doc = h.popups[0].document;
   const dispatched = () => [...doc.querySelectorAll('iframe')].map(frame => frame.src);
   assert.deepEqual(dispatched(), ['https://direct.example/1?sig=abc#part']);
 
   second.href += '?signature=changed';
-  next();
-  await tick();
+  await next();
 
   assert.deepEqual(dispatched(), ['https://direct.example/1?sig=abc#part']);
   assert.match(doc.querySelector('[role="status"]').textContent, /source link changed/i);
@@ -1269,16 +1276,13 @@ test('live profile wakeups reconcile missed changes without reinjection, request
 
 test('live exclusions between browser dispatches preserve the first file and release unsent parts', async t => {
   const h = await page(t, archive('files.example', [1,2], ''), liveStorage(), { script: loader });
-  const timeout = h.w.setTimeout.bind(h.w);
-  let next;
-  h.w.setTimeout = (fn, ms, ...args) => ms === 650 ? (next = fn) : timeout(fn, ms, ...args);
+  const next = holdDelay(h, 650);
   await unlockPair(h);
   const doc = h.popups[0].document;
   const first = doc.querySelector('iframe');
   assert.equal(first.src, 'https://direct.example/1?sig=abc#part');
   h.shared.data.set(profileKey, blocked); // No event before the timer.
-  next();
-  await tick();
+  await next();
   assert.deepEqual([...doc.querySelectorAll('iframe')], [first]);
   assert.equal(doc.querySelectorAll('a[href]').length, 1);
   assert.match(doc.querySelector('[role=status]').textContent, /settings|excluded/i);
@@ -1287,11 +1291,7 @@ test('live exclusions between browser dispatches preserve the first file and rel
 });
 
 test('live exclusion during OAuth refresh keeps rotated credentials but prevents the pending unlock', async t => {
-  const shared = liveStorage();
-  shared.data.set('rdOauthAccessTokenExpiresAt', 0);
-  shared.data.set('rdOauthClientId', 'fixture');
-  shared.data.set('rdOauthClientSecret', 'fixture-secret');
-  shared.data.set('rdOauthRefreshToken', 'fixture-refresh');
+  const shared = refreshingStorage();
   const h = await page(t, sample, shared, { script: loader });
   h.click(h.rd());
   await wait(175);
@@ -1337,11 +1337,7 @@ test('live exclusion after JD dispatch keeps the actual delivery result and does
 });
 
 test('live re-enable during refresh cannot revive the original unlock', async t => {
-  const shared = liveStorage();
-  shared.data.set('rdOauthAccessTokenExpiresAt', 0);
-  shared.data.set('rdOauthClientId', 'fixture');
-  shared.data.set('rdOauthClientSecret', 'fixture-secret');
-  shared.data.set('rdOauthRefreshToken', 'fixture-refresh');
+  const shared = refreshingStorage();
   const h = await page(t, sample, shared, { script: loader });
   h.click(h.rd());
   await wait(175);
@@ -1365,9 +1361,7 @@ test('live re-enable during refresh cannot revive the original unlock', async t 
 test('live re-enable cannot restart a pending device authorization or replace the saved session', async t => {
   const shared = liveStorage();
   const h = await page(t, sample, shared, { script: loader });
-  let poll;
-  const timeout = h.w.setTimeout.bind(h.w);
-  h.w.setTimeout = (fn, ms, ...args) => ms === 2000 ? (poll = fn) : timeout(fn, ms, ...args);
+  const poll = holdDelay(h, 2000);
   h.menus.get(oauthMenu)();
   h.click(h.action('Connect'));
   h.respond(h.requests[0], JSON.stringify({
@@ -1378,8 +1372,7 @@ test('live re-enable cannot restart a pending device authorization or replace th
     shared.data.set(profileKey, value);
     h.w.dispatchEvent(new h.w.Event('pageshow'));
   }
-  poll();
-  await tick();
+  await poll();
   assert.equal(h.requests.length, 1);
   assert.equal(h.popups[0].document, undefined, 'cancelled authorization closes the popup');
   assert.equal(shared.data.get('rdOauthAccessToken'), 'local-test');
@@ -1466,9 +1459,7 @@ test('OAuth with blocked popups completes through a native code prompt, includin
   for (const throws of [false, true]) {
     const shared = liveStorage();
     const h = await page(t, sample, shared, { script: loader });
-    const timeout = h.w.setTimeout.bind(h.w);
-    let poll;
-    h.w.setTimeout = (fn, ms, ...args) => ms === 2000 ? (poll = fn) : timeout(fn, ms, ...args);
+    const poll = holdDelay(h, 2000);
     h.w.open = () => { if (throws) throw new Error('blocked'); return null; };
     const prompts = [];
     h.w.prompt = (msg, code) => { prompts.push([msg, code]); return code; };
@@ -1483,8 +1474,7 @@ test('OAuth with blocked popups completes through a native code prompt, includin
     assert.equal(prompts[0][1], deviceReply.user_code);
     assert.doesNotMatch(h.root.textContent + h.d.body.textContent, /SYNTHETIC-CODE|fixture-device/);
     assert.equal(h.w.location.hostname, 'page.example');
-    poll();
-    await tick();
+    await poll();
     assert.match(h.requests[1].url, /device\/credentials/);
     h.respond(h.requests[1], JSON.stringify({ client_id: 'fixture-id', client_secret: 'fixture-secret' }));
     await tick();
@@ -1529,10 +1519,9 @@ test('OAuth with blocked popups preserves the session on cancel, invalid URL, ex
 test('device expiry: late token after a blocked popup leaves the original session intact', async t => {
   const shared = liveStorage();
   const h = await page(t, sample, shared, { script: loader });
-  let now = Date.now(), poll;
+  let now = Date.now();
   h.w.Date.now = () => now;
-  const timeout = h.w.setTimeout.bind(h.w);
-  h.w.setTimeout = (fn, ms, ...args) => ms === 2000 ? (poll = fn) : timeout(fn, ms, ...args);
+  const poll = holdDelay(h, 2000);
   h.w.open = () => null;
   h.w.prompt = () => 'OK';
   h.menus.get(oauthMenu)();
@@ -1540,8 +1529,7 @@ test('device expiry: late token after a blocked popup leaves the original sessio
   h.respond(h.requests[0], JSON.stringify(deviceReply));
   await tick();
   now += deviceReply.expires_in * 1000 - 500;
-  poll();
-  await tick();
+  await poll();
   h.respond(h.requests[1], JSON.stringify({ client_id: 'fixture-id', client_secret: 'fixture-secret' }));
   await tick();
   assert.match(h.requests[2].url, /oauth\/v2\/token/);
@@ -1552,4 +1540,253 @@ test('device expiry: late token after a blocked popup leaves the original sessio
   assert.equal(shared.data.has('rdOauthClientSecret'), false);
   assert.equal(h.get('.inline').getAttribute('role'), 'alert');
   assert.equal(h.requests.length, 3);
+});
+
+for (const [scenario, extra, warning] of [
+  ['gap', archive('files.example',[3],''), /Missing 2/],
+  ['repeated number', archive('files.example',[1],'?dup'), /Repeated part numbers/],
+  ['mirror', archive('other.example',[1],''), null],
+  ['sibling host', archive('other.files.example',[2],''), /server names/]
+]) {
+  test('late ' + scenario + ' withdraws automatic picks and keeps explicit choices', async t => {
+    const shared = localStorageFixture(['files.example','other.example']);
+    const h = await page(t, archive('files.example',[1],'') + sample, shared);
+    h.key('KeyS');
+    h.get('.row input').click();
+    h.get('.row input').click();
+    h.d.querySelector('main').insertAdjacentHTML('beforeend', extra);
+    await wait(200);
+    assert.equal(h.root.querySelectorAll('.row input:checked').length, 2);
+    h.w.confirm = text => { h.prompts.push(text); return false; };
+    h.click(h.get('footer .primary'));
+    if (warning) assert.match(h.prompts[0], warning);
+    h.key('KeyS');
+    assert.equal(h.root.querySelectorAll('.row input:checked').length, 1);
+    assert.match(h.get('.row input:checked').closest('.row').textContent, /North Pier/);
+  });
+}
+
+test('late mirror removes an untouched automatic choice without reopening the panel', async t => {
+  const h = await page(t, archive('files.example',[1],''), localStorageFixture(['files.example','other.example']));
+  h.key('KeyS');
+  assert.equal(h.get('.row input').checked, true);
+  h.d.querySelector('main').insertAdjacentHTML('beforeend', archive('other.example',[1],''));
+  await wait(200);
+  assert.equal(h.get('footer .primary').disabled, true);
+});
+
+test('resuming a frozen results tab cannot repeat a part claimed by another tab', async t => {
+  const shared = localStorageFixture();
+  const h = await page(t, archive('files.example',[1,2],''), shared);
+  const next = holdDelay(h, 650);
+  await unlockPair(h);
+  shared.data.get(ledgerKey)[1].busyUntil = Date.now() - 1;
+  const b = await page(t, archive('files.example',[2],''), shared);
+  await wait(30);
+  b.key('KeyJ');
+  b.click(b.action('History'));
+  b.click(b.action('Reset'));
+  b.key('KeyS');
+  b.get('.row input').click(); // Only part 2 is present here.
+  b.click(b.get('footer .primary'));
+  await wait(175);
+  b.respond(b.requests[0], JSON.stringify({download:'https://direct.example/2?sig=abc#part'}));
+  await tick();
+  const dispatched = tab => [...tab.popups[0].document.querySelectorAll('iframe')].map(f => f.src);
+  assert.deepEqual(dispatched(b), ['https://direct.example/2?sig=abc#part']);
+  await next();
+  assert.deepEqual(dispatched(h), ['https://direct.example/1?sig=abc#part']);
+  assert.deepEqual(shared.data.get(ledgerKey).map(e => e.state), ['accepted', 'accepted']);
+  assert.equal(h.action('Resume 1'), undefined);
+});
+
+test('Files completes the paused claim without leaving Resume available', async t => {
+  const shared = localStorageFixture();
+  const h = await page(t, archive('files.example',[1,2],''), shared);
+  const next = holdDelay(h, 650);
+  await unlockPair(h);
+  h.popups[0].closed = true;
+  await next();
+  assert.ok(h.action('Resume 1'));
+  h.click(h.root.querySelectorAll('.row .actions button:first-child')[1]);
+  await tick();
+  const results = h.popups[1].document;
+  h.click(results.querySelector('button'));
+  await wait(170);
+  assert.equal(results.querySelector('iframe').src, 'https://direct.example/2?sig=abc#part');
+  assert.equal(h.action('Resume 1'), undefined);
+  assert.deepEqual(shared.data.get(ledgerKey).map(e => e.state), ['accepted', 'accepted']);
+  assert.equal(h.requests.length, 2);
+});
+
+async function manualResults(t) {
+  const h = await page(t, sample, liveStorage(), { script: loader });
+  h.click(h.rd());
+  await wait(170);
+  h.respond(h.requests[0], JSON.stringify([1,2].map(n => ({download:'https://direct.example/' + n}))));
+  await tick();
+  return h;
+}
+
+test('manual results protect individual requests and Download remaining across tabs', async t => {
+  const h = await manualResults(t);
+  const doc = h.popups[0].document;
+  h.click(doc.querySelector('a'));
+  await wait(170);
+  h.click(doc.querySelector('button'));
+  await wait(170);
+  assert.deepEqual([...doc.querySelectorAll('iframe')].map(f => f.src), ['https://direct.example/1','https://direct.example/2']);
+  assert.deepEqual(h.shared.data.get(ledgerKey).map(e => e.state), ['accepted']);
+  const other = await page(t, sample, h.shared);
+  await wait(30);
+  other.key('KeyS');
+  assert.equal(other.get('footer .primary').disabled, true);
+});
+
+for (const change of ['account', 'source', 'reset', 'exclusion']) {
+  test('a stale results tab cannot dispatch via button or link after ' + change, async t => {
+    const h = await manualResults(t);
+    const doc = h.popups[0].document;
+    if (change === 'account') h.shared.data.set('rdOauthSessionGeneration', 'switched');
+    if (change === 'source') h.d.querySelector('a').href += '?changed';
+    if (change === 'exclusion') h.shared.data.set(profileKey, blocked);
+    if (change === 'reset') {
+      h.key('KeyJ');
+      h.click(h.action('History'));
+      h.click(h.action('Clear History'));
+    }
+    h.click(doc.querySelector('a'));
+    h.click(doc.querySelector('button'));
+    await wait(150);
+    assert.equal(doc.querySelector('iframe,a[href]'), null);
+    assert.equal(h.shared.data.get(ledgerKey).length, 0);
+  });
+}
+
+test('ordinary files have a Resume action after a stopped selection', async t => {
+  const h = await page(t, sample + '<a href="https://files.example/second">second</a>', localStorageFixture());
+  const next = holdDelay(h, 650);
+  h.key('KeyS');
+  h.click(h.get('footer .primary'));
+  await wait(170);
+  for (const n of [1,2]) {
+    h.respond(h.requests[n-1], JSON.stringify({download:'https://direct.example/' + n}));
+    await tick();
+  }
+  h.popups[0].closed = true;
+  await next();
+  h.click(h.action('Resume 1'));
+  await wait(170);
+  assert.equal(h.popups[1].document.querySelector('iframe').src, 'https://direct.example/2');
+  assert.equal(h.requests.length, 2);
+});
+
+test('focus follows the same source and destination when a row and its shortcut disappear', async t => {
+  const h = await page(t, archive('files.example',[1,2,3],''), localStorageFixture());
+  h.key('KeyJ');
+  const buttons = () => h.root.querySelectorAll('.row .actions button:first-child');
+  buttons()[1].focus();
+  h.d.querySelector('main a').remove();
+  await wait(200);
+  assert.equal(h.root.activeElement, buttons()[0]);
+  assert.match(h.root.activeElement.getAttribute('aria-label'), /locally.*part2/);
+  h.d.querySelector('main a').remove();
+  await wait(200);
+  assert.equal(h.root.activeElement, h.action('Quick actions'));
+});
+
+test('wake refreshes the list once and an unrelated history change does not rebuild it', async t => {
+  const h = await page(t);
+  h.key('KeyS');
+  let renders = 0;
+  const body = h.get('section'), replace = body.replaceChildren;
+  body.replaceChildren = function (...args) { renders++; return replace.apply(this,args); };
+  h.w.dispatchEvent(new h.w.Event('pageshow'));
+  assert.equal(renders, 1);
+  protect(h.shared, 'https://files.example/unrelated');
+  h.shared.listeners.find(l => l.key === ledgerKey).callback(ledgerKey, null, [], true);
+  assert.equal(renders, 1);
+});
+
+function refreshingStorage() {
+  const shared = liveStorage();
+  shared.data.set('rdOauthAccessTokenExpiresAt', 0);
+  shared.data.set('rdOauthClientId', 'fixture');
+  shared.data.set('rdOauthClientSecret', 'fixture-secret');
+  shared.data.set('rdOauthRefreshToken', 'fixture-refresh');
+  return shared;
+}
+
+for (const change of ['closed popup','changed source','lost claim']) {
+  test('no new unlock after ' + change + ' during a token refresh', async t => {
+    const shared = refreshingStorage();
+    const h = await page(t, sample, shared, { script: loader });
+    h.click(h.rd());
+    await wait(175);
+    assert.match(h.requests[0].url, /oauth\/v2\/token/);
+    if (change === 'closed popup') h.popups[0].closed = true;
+    if (change === 'changed source') h.d.querySelector('a').href += '?changed';
+    if (change === 'lost claim') protect(shared, h.d.querySelector('a').href);
+    h.respond(h.requests[0], JSON.stringify({ access_token:'fresh', refresh_token:'rotated', expires_in:3600 }));
+    await tick();
+    assert.equal(h.requests.length, 1);
+    assert.equal(shared.data.get('rdOauthRefreshToken'), 'rotated');
+    if (change === 'lost claim') assert.equal(shared.data.get(ledgerKey)[0].owner, 'previous');
+  });
+}
+
+test('a rejected refresh cannot silently move the next archive part to another login', async t => {
+  const shared = refreshingStorage();
+  shared.data.set('rdOauthAccessTokenExpiresAt', Date.now() + 600000);
+  const h = await page(t, archive('files.example',[1,2],''), shared);
+  h.key('KeyJ');
+  h.click(h.action('Download 2'));
+  await wait(170);
+  h.respond(h.requests[0], JSON.stringify({ download:'https://direct.example/1' }));
+  await tick();
+  for (const i of [1,2]) {
+    h.requests[i].onload({ status:401, responseText:'{"error_code":8}' });
+    await tick();
+  }
+  assert.match(h.requests[2].url, /oauth\/v2\/token/);
+  assert.equal(h.requests.length, 3);
+  assert.equal(shared.data.get(ledgerKey).length, 0);
+});
+
+test('cancel while polling suppresses the token exchange and failed clipboard copies leave no hidden fields', async t => {
+  const h = await page(t, '', liveStorage(), { script: loader });
+  const poll = holdDelay(h, 2000);
+  h.menus.get(oauthMenu)();
+  h.click(h.action('Connect'));
+  h.respond(h.requests[0], JSON.stringify(deviceReply));
+  await tick();
+  const popup = h.popups[0];
+  popup.document.execCommand = () => { throw Error('clipboard unavailable'); };
+  popup.document.querySelector('button').click();
+  assert.equal(popup.document.querySelector('textarea'), null);
+  await poll();
+  popup.closed = true;
+  h.respond(h.requests[1], JSON.stringify({client_id:'fixture', client_secret:'fixture-secret'}));
+  await tick();
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.shared.data.get('rdOauthAccessToken'), 'local-test');
+});
+
+test('a burst of protected links schedules a single list rebuild', async t => {
+  const shared = localStorageFixture();
+  const parts = Array.from({length:30}, (_,i) => i + 1);
+  const pending = [];
+  for (const n of parts) protect(shared,'https://files.example/file/id/Studio.Session.part' + n + '.rar');
+  const crypto = {subtle:{digest: (_, data) => new Promise(resolve => {
+    pending.push(() => resolve(createHash('sha256').update(data).digest()));
+  })}};
+  const h = await page(t, archive('files.example',parts,''), shared, {crypto});
+  h.key('KeyS');
+  const body = h.get('section'), replace = body.replaceChildren;
+  let renders = 0;
+  body.replaceChildren = function (...args) { renders++; return replace.apply(this,args); };
+  pending.forEach(resolve => resolve());
+  await wait(40);
+  assert.equal(renders, 1);
+  assert.equal(h.get('footer .primary').disabled, true);
 });

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader
 // @namespace    https://tampermonkey.net/
-// @version      1.3.2
+// @version      1.3.3
 // @updateURL    https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js
 // @description  Loads the shared Real-Debrid/JDownloader script with private local configuration.
@@ -188,11 +188,14 @@
 
   function validateCore(source) {
     if (typeof source !== 'string' || source.length < 1_000 || source.length > 500_000 ||
-        !source.includes('// @name         Real-Debrid OAuth + JDownloader (Shared Core)') ||
-        !source.includes('// @namespace    shared.real-debrid.jdownloader') ||
         !source.includes('globalThis.RD_JD_CONFIG')) return null;
-    const header = source.match(/^\/\/ ==UserScript==\r?\n([\s\S]*?)^\/\/ ==\/UserScript==[ \t]*\r?$/m)?.[1] || '';
-    const versions = [...header.matchAll(/^\/\/[ \t]*@version[ \t]+([^\r\n]*)/gm)];
+    const header = source.match(/^\/\/ ==UserScript==\r?\n([\s\S]*?\n)\/\/ ==\/UserScript==[ \t]*(?:\r?\n|$)/)?.[1] || '';
+    const field = name => [...header.matchAll(new RegExp('^//[ \\t]*@' + name + '[ \\t]+([^\\r\\n]*)', 'gm'))];
+    const names = field('name');
+    const namespaces = field('namespace');
+    if (names.length !== 1 || names[0][1].trim() !== 'Real-Debrid OAuth + JDownloader (Shared Core)' ||
+        namespaces.length !== 1 || namespaces[0][1].trim() !== 'shared.real-debrid.jdownloader') return null;
+    const versions = field('version');
     const version = versions[0]?.[1].trim() || '';
     // Match the semantic-version contract enforced by the exact-base PR guard.
     const number = '(?:0|[1-9][0-9]*)';
@@ -200,11 +203,14 @@
     const semver = new RegExp(`^${number}\\.${number}\\.${number}(?:-${prerelease}(?:\\.${prerelease})*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$`);
     if (versions.length !== 1 || !semver.test(version)) return null;
     try {
-      new Function(source);
-      return { source, version };
-    } catch {
-      return null;
+      // Parse as a strict script, exactly like runCore. The unconditional
+      // first statement prevents any downloaded statement from running.
+      // Function bodies would incorrectly accept a top-level return.
+      eval('"use strict"; throw null;\n' + source);
+    } catch (error) {
+      if (error === null) return { source, version };
     }
+    return null;
   }
 
   function cachedSource() {
@@ -212,16 +218,34 @@
     return typeof value === 'string' ? value : null;
   }
 
+  // Only used to recognize an identical failed response, never for trust.
+  // Keep a short marker instead of a second copy of the source.
+  function buildId(source) {
+    let hash = 2166136261;
+    for (let i = 0; i < source.length; i++) hash = Math.imul(hash ^ source.charCodeAt(i), 16777619);
+    return source.length + '-' + (hash >>> 0);
+  }
+
+  function discardCore(source, failed = false) {
+    // A peer may already have replaced this build while it was starting.
+    if (cachedSource() !== source) return;
+    GM_deleteValue(STORAGE.etag);
+    GM_deleteValue(STORAGE.source);
+    const status = getStatus();
+    if (failed || status.available) {
+      const next = { ...status, available: '' };
+      if (failed) next.blockedBuild = buildId(source);
+      GM_setValue(STORAGE.status, next);
+    }
+  }
+
   function readCachedCore() {
     const source = cachedSource();
     if (source === '') return null;
     const core = validateCore(source);
-    if (!core && cachedSource() === source) {
+    if (!core) {
       console.warn('[RD + JD loader] Discarded an invalid cached shared core.');
-      GM_deleteValue(STORAGE.etag);
-      GM_deleteValue(STORAGE.source);
-      const status = getStatus();
-      if (status.available) GM_setValue(STORAGE.status, { ...status, available: '' });
+      discardCore(source);
     }
     return core;
   }
@@ -241,7 +265,9 @@
     try {
       runCore(core.source, coreRequest, coreMenu);
     } catch (error) {
-      console.error('[RD + JD loader] Could not start the shared script.', error);
+      discardCore(core.source, true);
+      console.error('[RD + JD loader] Could not start the shared script. Check for updates and reload.', error);
+      return false;
     }
   }
 
@@ -328,6 +354,15 @@
           if (!next) return fail('GitHub returned an invalid shared core; it was not saved.');
 
           const { source, version } = next;
+          const blocked = getStatus().blockedBuild;
+          if (blocked && blocked === buildId(source)) {
+            if (!manual || !window.confirm('This exact build failed to start. Retry it on the next page load?')) {
+              return fail('The shared core still matches the failed build.');
+            }
+            if (activeOwner() !== owner || cachedSource() !== previousSource || !allowedProfile()) {
+              return fail('Settings or the cache changed while confirming.');
+            }
+          }
           if (!current) {
             const nextEtag = response.responseHeaders?.match(/^[ \t]*etag[ \t]*:([^\r\n]*)/im)?.[1].trim();
             if (changed) GM_setValue(STORAGE.source, source);
@@ -337,7 +372,7 @@
           GM_deleteValue(STORAGE.lease);
           GM_setValue(STORAGE.status, { available: version, lastSuccess: Date.now() });
           refreshSettings?.();
-          if (!manual && !cached) executeSharedCore(next);
+          if (!manual && !cached && cachedSource() === source) executeSharedCore(next);
           if (manual) {
             notifyManual(changed
               ? `Shared core ${version} was saved. Reload the page to use it.`
@@ -381,7 +416,7 @@
     if (!window.document.hidden) reconcileProfile();
   });
 
-  const cached = readCachedCore();
-  if (cached) executeSharedCore(cached);
+  let cached = readCachedCore();
+  if (cached && executeSharedCore(cached) === false) cached = null;
   if (due(cached) && allowedProfile()) checkForSharedCoreUpdate(cached);
 })();
