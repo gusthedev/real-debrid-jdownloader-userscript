@@ -17,7 +17,7 @@ const run = step.match(/^        run: \|\n([\s\S]*)/m)?.[1].replace(/^          
 assert.ok(run, 'Exercise the actual CI shell commands');
 
 const core = (version, body = '') =>
-    `// ==UserScript==\n// @version ${version}\n// ==/UserScript==\n${body}\n`;
+    `// ==UserScript==\n// @version ${version}\n// ==/UserScript==\nconst CORE_VERSION = '${version}';\n${body}\n`;
 
 function fixture(t) {
     const root = mkdtempSync(join(tmpdir(), 'ci-workflow-'));
@@ -151,3 +151,11 @@ for (const before of [undefined, '0'.repeat(40), 'a'.repeat(40)]) {
         assert.doesNotMatch(result.stdout, /unchanged/);
     });
 }
+
+test('the workflow rejects a new header with a stale runtime version', t => {
+    const f = fixture(t);
+    const candidate = f.commit({ [coreFile]: core('1.2.4').replace("'1.2.4'", "'1.2.3'") });
+    const result = f.check('push', { before: f.base }, candidate);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /CORE_VERSION must match/);
+});

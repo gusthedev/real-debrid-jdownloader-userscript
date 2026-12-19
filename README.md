@@ -2,7 +2,7 @@
 
 This repository contains the shared, endpoint-free core for a Tampermonkey userscript that adds Real-Debrid and JDownloader buttons beside supported host links. JDownloader success is shown only after its configured endpoint returns HTTP 2xx and the Flash interface reports `success`.
 
-## Downloading with shared core 7.7.4
+## Downloading with shared core 7.7.5
 
 **Download** unlocks the link with Real-Debrid and opens it locally. **Send to JD** sends the original supported URL to JDownloader. Each destination tracks its own results. A JDownloader send never prevents a local download.
 
@@ -11,11 +11,11 @@ YouTube links stay free of download buttons and are excluded from **Page links**
 Open **Page links** with the link count at the bottom of a page, the Tampermonkey menu or Option/Alt + Shift + J. Option/Alt + Shift + S opens **Select links**. Escape closes the panel. Keyboard shortcuts ignore text fields.
 
 - **Quick actions** groups repeated URLs and shows persistent results alongside each link. Change **Batch destination** from the default **Local downloads** to **JDownloader** for the other service.
-- **Multipart archives** appear by host and archive name. For example, if two mirrors each have five parts, choose **Download 5** on one host to request them in order, or **Select only** to review or edit the selection. Mirrored sets start unchecked. The script recognizes numbered `.part01.rar`, ZIP/7z equivalents, optional trailing `.html`, and numbered volumes such as `.7z.001`. Missing or repeated part numbers disable the group shortcut. A gap beyond the highest visible part on any supported mirror cannot be inferred. Grouping depends on recognizable filenames and the supported-host list.
-- **Different folders or file IDs** can mean separate archives with the same name. These parts stay grouped but start unchecked. Some hosts give every part its own path, so a valid set can also trigger the warning. Verify the parts before confirming a local download or JDownloader send. Query strings and fragments do not affect this check and are preserved when sent.
+- **Multipart archives** appear by host and archive name. For example, if two mirrors each have five parts, choose **Download 5** on one host to request them in order, or **Select only** to review or edit the selection. Mirrored, incomplete and repeated sets start unchecked. If a new link makes a set ambiguous, automatic checks are removed and your explicit choices stay selected. The script recognizes numbered `.part01.rar`, ZIP/7z equivalents, optional trailing `.html`, and numbered volumes such as `.7z.001`. Missing or repeated part numbers disable the group shortcut. A gap beyond the highest visible part on any supported mirror cannot be inferred. Grouping depends on recognizable filenames and the supported-host list.
+- **Different folders, file IDs or subdomains** can mean separate archives with the same name. These parts stay grouped but start unchecked. Some hosts give every part its own path, so a valid set can also trigger the warning. Verify the parts before confirming a local download or JDownloader send. Query strings and fragments do not affect this check and are preserved when sent.
 - **Select links** starts with eligible visible links. Hidden links require explicit selection. Review and confirm the destination and count. JDownloader receives one request per batch. Only its verified response means **Accepted**. For an uncertain delivery, check JDownloader before deliberately resending.
-- **Local batches** use one results tab. Keep it and the original page open. Confirm **Download 14** once to unlock and request all 14 files in order. If a source link changes or disappears, the queue stops before the next request. Review **Page links** before continuing. Allow downloads if your browser asks. Check the browser’s Downloads list to verify saves. The script can only track requests.
-- **Resume** appears on the original page for interrupted groups. If you close the results tab or use **Stop remaining requests**, choose **Resume** beside the host to request just the unlocked files still waiting. The links stay in memory until you leave the page and may expire. **Files** reopens available results without another unlock. Use **Reset** if you need a fresh link.
+- **Local batches** use one results tab. Keep it and the original page open. Confirm **Download 14** once to unlock and request all 14 files in order. If a source link changes or disappears, a reservation lapses, or another tab takes over, the queue stops before the next download. Recheck the list before resuming. Review **Page links** before continuing. Allow downloads if your browser asks. Check the browser’s Downloads list to verify saves. The script can only track requests.
+- **Resume** appears on the original page for interrupted groups. If you close the results tab or use **Stop remaining requests**, choose **Resume** beside the host to request just the unlocked files still waiting. This works for ordinary selections as well as complete archives. The links stay in memory until you leave the page and may expire. **Files** reopens available results without another unlock. Using **Download all locally** or choosing individual results in **Files** updates the remaining list and protects a completed source against repeats. A previously requested file can still be opened directly if the browser blocked it. Use **Reset** if you need a fresh link.
 - **History** shows recent actions on this page (up to 100 timestamped entries) and links still protected against duplicates, including after a reload. **Files** reopens available results held in page memory. **Retry** retries a rejected request.
 - **Settings** lets you choose full, compact or hidden controls for this hostname. Reopen hidden controls from the menu. Check the active core, host synchronization, local OAuth status and JDownloader connectivity here. The test sends an empty URL list.
 
@@ -32,7 +32,7 @@ Reset and Clear History keep active requests, downloaded files, settings and acc
 - The public core contains no personal JDownloader hostname, password, OAuth token, generated client secret, or account credential.
 - The Real-Debrid client ID in the core is the public client ID that Real-Debrid documents for open-source apps.
 - Per-user OAuth credentials and tokens are generated during authorization and remain in Tampermonkey storage in the browser.
-- Loader **1.3.2** stores the endpoint, authorized hostname and private exclusions under `rdJdLoader.profile.v1` in the existing script's Tampermonkey storage. Treat storage and backups as private. The public update URLs contain no settings.
+- Loader **1.3.3** stores the endpoint, authorized hostname and private exclusions under `rdJdLoader.profile.v1` in the existing script's Tampermonkey storage. Treat storage and backups as private. The public update URLs contain no settings.
 
 ## Upgrade an installed loader in place
 
@@ -59,7 +59,7 @@ Install the [standard loader](https://raw.githubusercontent.com/gusthedev/real-d
 
 ## Changes in open tabs
 
-Reload older tabs once to run **loader 1.3.2 and core 7.7.4** together. The loader guards API requests even with a cached older core. The new core also guards browser downloads, pending actions and controls. Both loader identities keep their existing settings and OAuth sessions.
+Reload older tabs once to run **loader 1.3.3 and core 7.7.5** together. The loader guards API requests even with a cached older core. The new core also guards browser downloads, pending actions and controls. Both loader identities keep their existing settings and OAuth sessions.
 
 - Adding an exclusion hides the controls and stops new requests on the domain and its subdomains as soon as the change is visible to that tab. A missing or invalid profile also blocks requests. The loader checks storage before starting the core and before sending requests. It rechecks on settings notifications, page restoration, focus and return to a visible tab. There is no polling.
 - Downloads already handed to the browser or JDownloader continue. An outstanding token refresh can save rotated credentials. An update already in flight can populate the shared cache without starting the core on an excluded page. Excluding a page cannot retract links already revealed.
@@ -77,13 +77,13 @@ After the first successful download, the loader starts the cached core immediate
 - Tabs in one installation share a short reservation and recheck it after 100 ms before requesting an update. The reservation expires after 20 seconds if a tab disappears. Coordination is best effort because Tampermonkey storage can propagate late. Separate browsers and profiles check independently.
 - **Settings** shows the active version in this tab, the available version cached for the next page load, and the local time of the last successful check. Only a validated download or a 304 with a usable cache advances that time. A new version never replaces a running tab's controls or interrupts its downloads.
 - The loader validates metadata, semantic version and syntax before replacing its only cached core. A failed check or invalid response leaves the existing copy intact. A damaged cache requires a fresh download.
-- If a valid build throws during startup, the loader stops after one attempt on that page to avoid duplicate controls. It has no older build to restore. When a fix is available, choose **Check for shared-core updates now** in Tampermonkey and reload.
+- If startup throws, the loader avoids a second start on that page. It removes the failing cached source and ETag if they are still current and saves a short build fingerprint. Automatic checks skip the same failing response. A different valid build can recover on the next eligible check. Until then, offline startup is unavailable. For a one-time retry after a temporary failure, choose **Check for shared-core updates now**, confirm the retry and reload. No backup source is stored.
 
 ## Stored values
 
-The loader keeps one source, its ETag, the last attempt time, a short update reservation and the last successful check's version and timestamp under `rdJdLoader.sharedCore.*.v1`. On an allowed page with a valid profile, loader 1.3.2 removes the old backup, startup marker and failed-version field. The active cache, pairing, private settings and history stay in place.
+The loader keeps one source, its ETag, the last attempt time, a short update reservation and the last successful check's version and timestamp under `rdJdLoader.sharedCore.*.v1`. On an allowed page with a valid profile, loader 1.3.3 removes the old backup, startup marker and failed-version field. The active cache, pairing, private settings and history stay in place.
 
-The current hostname's display mode is stored under `rdJd.display.<hostname>`. On pages with Web Crypto, `rdJd.recent.v1` stores destination-specific SHA-256 fingerprints, operation IDs, timing and states. It contains no URLs, filenames, server addresses, or tokens. Pending actions become uncertain after 30 seconds without a result or renewal. Multi-link local batches renew their protection every 15 seconds while running. Finished entries are capped at 500, expire after 30 minutes and are pruned on use. In-page results can remain for the current page.
+The current hostname's display mode is stored under `rdJd.display.<hostname>`. On pages with Web Crypto, `rdJd.recent.v1` stores destination-specific SHA-256 fingerprints, operation IDs, timing and states. It contains no URLs, filenames, server addresses, or tokens. Pending actions become uncertain after 30 seconds without a result or renewal. Active local requests renew their protection every 15 seconds while running. Finished entries are capped at 500, expire after 30 minutes and are pruned on use. In-page results can remain for the current page.
 
 The same loader can share state across tabs with the value listener. A short reservation and ownership recheck reduce concurrent duplicates. This is best effort because storage events can be delayed and writes are not transactional. Without Web Crypto, duplicate checks apply within the page. Separate browsers, devices and installations do not share this state.
 
@@ -103,7 +103,7 @@ You can leave popup blocking enabled. A successful connection updates the accoun
 
 ## OAuth disconnect and recovery
 
-The device code must still be valid when the script receives credentials and when it saves the token response. If either response arrives at or after expiry, start a new connection. The previous session stays intact. Normal token refreshes use their own expiry rules.
+Closing the authorization popup cancels any pending exchange. Closing a download tab or changing the source during a refresh stops the pending unlock but lets a rotated token finish saving. The device code must still be valid when the script receives credentials and when it saves the token response. If either response arrives at or after expiry, start a new connection. The previous session stays intact. Normal token refreshes use their own expiry rules.
 
 Every completed device authorization replaces the session identity, including a direct reconnect. An older unlock cannot retry against a replacement session. An incomplete device response cannot inherit the old client's refresh token. Only a refresh of the current session can reuse its existing refresh token.
 
@@ -141,10 +141,10 @@ npm ci --ignore-scripts
 npm test
 ```
 
-Pull requests that change `real-debrid-jdownloader.user.js` must change its semantic `@version` relative to the PR base. CI compares the tested PR merge result with its exact base, fetching only that base at depth one; dependency-only (including Dependabot), workflow-only, documentation-only, and loader-only changes do not require a core bump. Only bump a loader version when that loader changes.
+Pull requests that change `real-debrid-jdownloader.user.js` must change its semantic `@version` relative to the PR base and match the runtime `CORE_VERSION`. CI compares the tested PR merge result with its exact base, fetching only that base at depth one; dependency-only (including Dependabot), workflow-only, documentation-only, and loader-only changes do not require a core bump. Only bump a loader version when that loader changes.
 
 To run the same check locally with the base and candidate commits available locally (CI uses the PR merge commit as the candidate):
 
 ```sh
-node scripts/check-shared-core-version.cjs <base-sha> <candidate-sha> real-debrid-jdownloader.user.js
+node scripts/check-shared-core-version.cjs <base-sha> <candidate-sha> real-debrid-jdownloader.user.js CORE_VERSION
 ```
