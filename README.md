@@ -2,7 +2,7 @@
 
 This repository contains the shared, endpoint-free core for a Tampermonkey userscript that adds Real-Debrid and JDownloader buttons beside supported host links. JDownloader success is shown only after its configured endpoint returns HTTP 2xx and the Flash interface reports `success`.
 
-## Downloading with shared core 7.7.3
+## Downloading with shared core 7.7.4
 
 **Download** unlocks the link with Real-Debrid and opens it locally. **Send to JD** sends the original supported URL to JDownloader. Each destination tracks its own results. A JDownloader send never prevents a local download.
 
@@ -32,7 +32,7 @@ Reset and Clear History keep active requests, downloaded files, settings and acc
 - The public core contains no personal JDownloader hostname, password, OAuth token, generated client secret, or account credential.
 - The Real-Debrid client ID in the core is the public client ID that Real-Debrid documents for open-source apps.
 - Per-user OAuth credentials and tokens are generated during authorization and remain in Tampermonkey storage in the browser.
-- Loader **1.3.1** stores the endpoint, authorized hostname and private exclusions under `rdJdLoader.profile.v1` in the existing script's Tampermonkey storage. Treat storage and backups as private. The public update URLs contain no settings.
+- Loader **1.3.2** stores the endpoint, authorized hostname and private exclusions under `rdJdLoader.profile.v1` in the existing script's Tampermonkey storage. Treat storage and backups as private. The public update URLs contain no settings.
 
 ## Upgrade an installed loader in place
 
@@ -40,7 +40,7 @@ Do this once in **each browser profile** with a private 1.2.0 loader. Finish act
 
 1. Open the existing script in the Tampermonkey dashboard. Note its exact `@name`, `@namespace`, full JDownloader address, matching `@connect` hostname and `excludedDomains`. Check any custom `@exclude` lines too.
 2. In the script's own settings, preserve private match patterns as user excludes. Add only the previously authorized JDownloader hostname to its user domain whitelist, or approve **only that host** when Tampermonkey asks during **Test connection**. Never allow all domains. If changing hosts later, remove the old permission.
-3. Replace the code **in the same editor** with the matching file below and save. Keep the same entry enabled. Deleting it or creating a second entry can lose access to existing OAuth, history and rollback data. For any other identity, keep the old script until there is a matching update channel.
+3. Replace the code **in the same editor** with the matching file below and save. Keep the same entry enabled. Deleting it or creating a second entry can lose access to your OAuth session, history and settings. For any other identity, keep the old script until there is a matching update channel.
 
 | Existing name | Namespace | Source to copy |
 | --- | --- | --- |
@@ -59,7 +59,7 @@ Install the [standard loader](https://raw.githubusercontent.com/gusthedev/real-d
 
 ## Changes in open tabs
 
-Reload older tabs once to run **loader 1.3.1 and core 7.7.3** together. The loader guards API requests even with a cached older core. The new core also guards browser downloads, pending actions and controls. Both loader identities keep their existing settings and OAuth sessions.
+Reload older tabs once to run **loader 1.3.2 and core 7.7.4** together. The loader guards API requests even with a cached older core. The new core also guards browser downloads, pending actions and controls. Both loader identities keep their existing settings and OAuth sessions.
 
 - Adding an exclusion hides the controls and stops new requests on the domain and its subdomains as soon as the change is visible to that tab. A missing or invalid profile also blocks requests. The loader checks storage before starting the core and before sending requests. It rechecks on settings notifications, page restoration, focus and return to a visible tab. There is no polling.
 - Downloads already handed to the browser or JDownloader continue. An outstanding token refresh can save rotated credentials. An update already in flight can populate the shared cache without starting the core on an excluded page. Excluding a page cannot retract links already revealed.
@@ -68,19 +68,20 @@ Reload older tabs once to run **loader 1.3.1 and core 7.7.3** together. The load
 
 Settings propagate through Tampermonkey within one installation. A suspended tab checks the latest saved state when it returns. It cannot detect an exclusion that was both added and removed while it missed all notifications.
 
-## Automatic updates and recovery
+## Automatic updates and offline startup
 
-Tampermonkey checks the loader's `@updateURL` and downloads higher versions from its matching `@downloadURL` on `main`, on Tampermonkey's schedule. Check for script updates in the dashboard to request an earlier check. A merge alone does not force running tabs to reload. Loader updates replace source edits, so keep private values in the configuration menu. Native loader updates and shared-core rollback are independent. Automatic rollback covers the core only.
+Tampermonkey checks the loader's `@updateURL` and downloads higher versions from its matching `@downloadURL` on `main`, on Tampermonkey's schedule. Check for script updates in the dashboard to request an earlier check. A merge alone does not force running tabs to reload. Loader updates replace source edits, so keep private values in the configuration menu.
 
-Once configured, the loader starts the cached core immediately. The first eligible page load after **one hour** checks `main` through GitHub's Contents API. Without a cached core, the retry interval is five minutes. Idle tabs never poll. **Check for shared-core updates now** bypasses the interval and revalidates the stored ETag. The repository is a trusted source of executable code. Review changes and protect the GitHub account with strong authentication.
+After the first successful download, the loader starts the cached core immediately, even when GitHub is offline. Pairing, unlocking links and sending to JDownloader still require access to their respective services. The first eligible page load after **one hour** checks `main` through GitHub's Contents API. Without a cached core, the retry interval is five minutes. Idle tabs never poll. **Check for shared-core updates now** bypasses the interval and revalidates the stored ETag. The repository is a trusted source of executable code. Review changes and protect the GitHub account with strong authentication.
 
 - Tabs in one installation share a short reservation and recheck it after 100 ms before requesting an update. The reservation expires after 20 seconds if a tab disappears. Coordination is best effort because Tampermonkey storage can propagate late. Separate browsers and profiles check independently.
 - **Settings** shows the active version in this tab, the available version cached for the next page load, and the local time of the last successful check. Only a validated download or a 304 with a usable cache advances that time. A new version never replaces a running tab's controls or interrupts its downloads.
-- The loader validates metadata, semantic version and syntax before saving. It retains one previously started core. If an untried release throws during startup, the loader restores that copy for the next page load and skips the failed version until another release is available. Reload the affected page to resume. Running two cores on a partially initialized page could duplicate controls. A first install has no backup. A host discovery outage or a later download failure does not trigger rollback.
+- The loader validates metadata, semantic version and syntax before replacing its only cached core. A failed check or invalid response leaves the existing copy intact. A damaged cache requires a fresh download.
+- If a valid build throws during startup, the loader stops after one attempt on that page to avoid duplicate controls. It has no older build to restore. When a fix is available, choose **Check for shared-core updates now** in Tampermonkey and reload.
 
 ## Stored values
 
-The loader uses `rdJdLoader.sharedCore.*.v1` in Tampermonkey storage for the source, one backup, ETag, startup version, last attempt, update reservation and check status. The status contains only version information and a timestamp.
+The loader keeps one source, its ETag, the last attempt time, a short update reservation and the last successful check's version and timestamp under `rdJdLoader.sharedCore.*.v1`. On an allowed page with a valid profile, loader 1.3.2 removes the old backup, startup marker and failed-version field. The active cache, pairing, private settings and history stay in place.
 
 The current hostname's display mode is stored under `rdJd.display.<hostname>`. On pages with Web Crypto, `rdJd.recent.v1` stores destination-specific SHA-256 fingerprints, operation IDs, timing and states. It contains no URLs, filenames, server addresses, or tokens. Pending actions become uncertain after 30 seconds without a result or renewal. Multi-link local batches renew their protection every 15 seconds while running. Finished entries are capped at 500, expire after 30 minutes and are pruned on use. In-page results can remain for the current page.
 

@@ -16,9 +16,7 @@ const STORAGE = {
   etag: 'rdJdLoader.sharedCore.etag.v1',
   lastAttempt: 'rdJdLoader.sharedCore.lastAttempt.v1',
   lease: 'rdJdLoader.sharedCore.lease.v1',
-  status: 'rdJdLoader.sharedCore.status.v1',
-  started: 'rdJdLoader.sharedCore.started.v1',
-  backup: 'rdJdLoader.sharedCore.backup.v1'
+  status: 'rdJdLoader.sharedCore.status.v1'
 };
 
 function core(version = '7.2.1') {
@@ -28,8 +26,7 @@ function core(version = '7.2.1') {
 // @version      ${version}
 // ${'validated fixture '.repeat(70)}
 // ==/UserScript==
-globalThis.__coreRuns = [...(globalThis.__coreRuns || []), '${version}'];
-globalThis.__configSeen = globalThis.RD_JD_CONFIG;`;
+globalThis.runs.push({ version: '${version}', config: globalThis.RD_JD_CONFIG });`;
 }
 
 const PROFILE = 'rdJdLoader.profile.v1';
@@ -44,12 +41,10 @@ function runLoader(storageValues = {}, {
   const requests = [];
   const menus = new Map();
   const alerts = [];
-  let syntaxChecks = 0;
   const events = new EventTarget();
   const document = new EventTarget();
   const context = {
-    URL, location: { hostname },
-    Function: function (source) { syntaxChecks++; return new Function(source); },
+    URL, location: { hostname }, runs: [],
     Date: class extends Date { static now() { return time; } },
     console: { error() {}, info() {}, warn() {} },
     window: {
@@ -78,9 +73,9 @@ function runLoader(storageValues = {}, {
     wake(type) {
       (type === 'visibilitychange' ? document : events).dispatchEvent(new Event(type));
     },
-    menus, alerts, context, requests, storage, syntaxChecks: () => syntaxChecks, advance: ms => { time += ms; },
+    menus, alerts, context, requests, storage, advance: ms => { time += ms; },
     checkManually: () => menus.get('Check for shared-core updates now')(),
-    runs: () => Array.from(context.__coreRuns || [])
+    runs: () => context.runs.map(run => run.version)
   };
 }
 
@@ -114,10 +109,10 @@ test('configured install fetches current main as raw source, caches, and execute
   assert.equal(h.storage.get(STORAGE.source), core());
   assert.equal(h.storage.get(STORAGE.etag), '"core-721"');
   assert.deepEqual(h.runs(), ['7.2.1']);
-  assert.equal(h.context.__configSeen, h.context.RD_JD_CONFIG);
-  assert.equal(h.context.__configSeen.jdownloaderEndpoint, configuredProfile.jdownloaderEndpoint);
-  assert.deepEqual(Array.from(h.context.__configSeen.excludedDomains), ['example.com']);
-  assert.equal(Object.isFrozen(h.context.__configSeen), true);
+  assert.equal(h.context.runs[0].config, h.context.RD_JD_CONFIG);
+  assert.equal(h.context.runs[0].config.jdownloaderEndpoint, configuredProfile.jdownloaderEndpoint);
+  assert.deepEqual(Array.from(h.context.runs[0].config.excludedDomains), ['example.com']);
+  assert.equal(Object.isFrozen(h.context.runs[0].config), true);
   assert.deepEqual(h.alerts, []);
 });
 
@@ -216,7 +211,10 @@ test('304 without a valid cache fails instead of claiming an unknown version is 
   assert.equal(h.requests.length, 2, 'failed request must release the in-flight guard');
 });
 
-const invalidVersions = [
+const invalidCores = [
+  ['non-string source', { damaged: true }],
+  ['syntax error', core() + '\nif ('],
+  ['wrong identity', core().replace('shared.real-debrid.jdownloader', 'other.namespace')],
   ['missing', core().replace('// @version      7.2.1\n', '')],
   ['empty', core('')],
   ['non-version', core('latest')],
@@ -229,8 +227,8 @@ const invalidVersions = [
   ['multiline', core().replace('// @version      7.2.1', '// @version\n// 7.2.1')]
 ];
 
-test('invalid version metadata is neither cached nor executed nor reported as current', async t => {
-  for (const [label, invalid] of invalidVersions) {
+test('invalid core code or metadata is neither cached nor executed nor reported as current', async t => {
+  for (const [label, invalid] of invalidCores) {
     await t.test(label, () => {
       const cold = runLoader();
       respond(cold.requests[0], invalid);
@@ -248,10 +246,15 @@ test('invalid version metadata is neither cached nor executed nor reported as cu
       assert.deepEqual(warm.runs(), ['7.2.1']);
       assert.match(warm.alerts.at(-1), /invalid shared core; it was not saved/);
 
-      const cached = runLoader({ [STORAGE.source]: invalid, [STORAGE.etag]: '"bad"' });
+      const cached = runLoader({
+        [STORAGE.source]: invalid, [STORAGE.etag]: '"bad"',
+        [STORAGE.status]: { available: '7.2.1', lastSuccess: NOW - HOUR }
+      });
       assert.deepEqual(cached.runs(), []);
       assert.equal(cached.storage.has(STORAGE.source), false);
       assert.equal(cached.storage.has(STORAGE.etag), false);
+      assert.equal(cached.storage.get(STORAGE.status).available, '');
+      assert.equal(cached.storage.get(STORAGE.status).lastSuccess, NOW - HOUR);
       assertRequest(cached.requests[0]);
       respond(cached.requests[0], core());
       assert.deepEqual(cached.runs(), ['7.2.1']);
@@ -295,20 +298,22 @@ test('failed manual checks preserve the active cache and allow another check', (
     assert.equal(h.storage.get(STORAGE.source), core());
     assert.equal(h.storage.get(STORAGE.etag), '"good"');
     assert.deepEqual(h.runs(), ['7.2.1']);
-    assert.match(h.alerts.at(-1), /The cached core remains active/);
+    assert.match(h.alerts.at(-1), /The cached core was kept/);
     h.checkManually();
     assert.equal(h.requests.length, 2);
   }
 });
 
-test('warm startup validates cached source only once', () => {
-  for (const lastAttempt of [0, NOW]) {
-    const h = runLoader({ [STORAGE.source]: core(), [STORAGE.lastAttempt]: lastAttempt });
-    assert.equal(h.syntaxChecks(), 1);
-    assert.equal(h.runs().length, 1);
-  }
+test('offline startup keeps the cached core usable across a failed background check and reload', () => {
+  const h = runLoader({ [STORAGE.source]: core(), [STORAGE.etag]: '"offline"' });
+  assert.deepEqual(h.runs(), ['7.2.1']);
+  h.requests[0].onerror();
+  assert.deepEqual(h.alerts, []);
+  assert.equal(h.storage.get(STORAGE.etag), '"offline"');
+  const next = runLoader(h.storage);
+  assert.deepEqual(next.runs(), ['7.2.1']);
+  assert.equal(next.requests.length, 0);
 });
-
 
 test('loader grants every privileged API required by the shared core', () => {
   const coreSource = fs.readFileSync(path.join(__dirname, '..', 'real-debrid-jdownloader.user.js'), 'utf8');
@@ -419,77 +424,15 @@ test('check time changes only on validated 200 and cached 304, including manual 
   assert.equal(status().available, '7.3.0');
 });
 
-test('startup failure restores the last started release across multiple pending updates, without double injection', () => {
-  const first = runLoader({ [STORAGE.source]: core() });
-  respond(first.requests[0], core('7.3.0'));
-  first.checkManually();
-  const broken = core('7.4.0') + '\nthrow new Error("partially started");';
-  respond(first.requests[1], broken);
-  const failed = runLoader(first.storage);
-  assert.deepEqual(failed.runs(), ['7.4.0']);
-  assert.equal(first.storage.get(STORAGE.source), core());
-  assert.equal(first.storage.has(STORAGE.etag), false);
-  assert.equal(first.storage.has(STORAGE.backup), false);
-  assert.equal(first.storage.get(STORAGE.status).failedVersion, '7.4.0');
-  assert.equal(first.storage.get(STORAGE.status).available, '7.2.1');
-  assert.deepEqual(failed.alerts, []);
-  const next = runLoader(first.storage, { time: NOW + HOUR });
-  assert.deepEqual(next.runs(), ['7.2.1']);
-  assertRequest(next.requests[0]);
-  respond(next.requests[0], broken);
-  assert.equal(first.storage.get(STORAGE.source), core());
-  assert.equal(first.storage.get(STORAGE.status).lastSuccess, NOW);
-  next.checkManually();
-  respond(next.requests[1], core('7.4.1'));
-  assert.equal(first.storage.get(STORAGE.status).failedVersion, undefined);
-  assert.deepEqual(runLoader(first.storage, { time: NOW + HOUR }).runs(), ['7.4.1']);
-});
-
-test('after successful startup the next backup advances, while skipped pages cannot promote a build', () => {
-  const first = runLoader({ [STORAGE.source]: core() });
-  respond(first.requests[0], core('7.3.0'));
-  const good = runLoader(first.storage);
-  good.checkManually();
-  respond(good.requests[0], core('7.4.0') + '\nfalse;');
-  const skipped = runLoader(first.storage);
-  assert.equal(skipped.storage.has(STORAGE.started), false);
-  skipped.checkManually();
-  respond(skipped.requests[0], core('7.5.0') + '\nthrow Error();');
-  runLoader(first.storage);
-  assert.equal(first.storage.get(STORAGE.source), core('7.3.0'));
-});
-
-test('invalid cached code falls back immediately, but a corrupt backup is never executed', () => {
-  const h = runLoader({ [STORAGE.source]: 'broken', [STORAGE.backup]: core(), [STORAGE.etag]: '"bad"' });
+test('a partial startup cannot inject a second core on wake or prevent an update', () => {
+  const h = runLoader({ [STORAGE.source]: core() + '\nthrow Error("partial startup");' });
+  h.wake('focus');
+  respond(h.requests[0], core('7.3.0'));
+  h.wake('pageshow');
   assert.deepEqual(h.runs(), ['7.2.1']);
-  assert.equal(h.storage.get(STORAGE.source), core());
-  assertRequest(h.requests[0]);
-  const empty = runLoader({ [STORAGE.source]: 'broken', [STORAGE.backup]: 'also broken' });
-  assert.deepEqual(empty.runs(), []);
-  assert.equal(empty.storage.has(STORAGE.source), false);
-  assert.equal(empty.storage.has(STORAGE.backup), false);
-  assertRequest(empty.requests[0]);
-});
-
-test('no-backup startup failure permits a clean five-minute retry without a permanent block', () => {
-  const h = runLoader();
-  respond(h.requests[0], core() + '\nthrow Error();');
-  assert.equal(h.storage.has(STORAGE.source), false);
-  assert.equal(h.storage.has(STORAGE.etag), false);
-  assert.equal(runLoader(h.storage, { time: NOW + FIVE_MINUTES - 1 }).requests.length, 0);
-  const retry = runLoader(h.storage, { time: NOW + FIVE_MINUTES });
-  respond(retry.requests[0], core());
-  assert.deepEqual(retry.runs(), ['7.2.1']);
-});
-
-test('a one-page exception in an already started version does not downgrade every tab', () => {
-  const h = runLoader({
-    [STORAGE.source]: core() + '\nthrow Error();',
-    [STORAGE.started]: '7.2.1', [STORAGE.backup]: core('7.2.0'), [STORAGE.lastAttempt]: NOW
-  });
-  assert.equal(h.storage.get(STORAGE.started), '7.2.1');
-  assert.equal(h.storage.has(STORAGE.status), false);
-  assert.equal(h.requests.length, 0);
+  const next = runLoader(h.storage);
+  assert.deepEqual(next.runs(), ['7.3.0']);
+  assert.equal(next.requests.length, 0);
 });
 
 const setup = 'Configure JDownloader and exclusions';
@@ -518,7 +461,7 @@ test('both existing identities use matching native release URLs and equivalent l
     const url = 'https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader' + suffix + '.user.js';
     assert.deepEqual(fields('name'), [name]);
     assert.deepEqual(fields('namespace'), [namespace]);
-    assert.deepEqual(fields('version'), ['1.3.1']);
+    assert.deepEqual(fields('version'), ['1.3.2']);
     assert.deepEqual(fields('updateURL'), [url]);
     assert.deepEqual(fields('downloadURL'), [url]);
     assert.deepEqual(fields('connect'), ['api.github.com', 'api.real-debrid.com']);
@@ -561,8 +504,9 @@ test('explicit configuration survives replacement and normalizes domain boundari
     assert.equal(tab.requests.length, 0);
     assert.equal(tab.context.RD_JD_CONFIG, undefined);
   }
-  const updated = runLoader(h.storage, {configured:false, hostname:'notexample.com', script:loaderSource.replace('1.3.1','1.3.2')});
+  const updated = runLoader(h.storage, {configured:false, hostname:'notexample.com', script:loaderSource.replace('1.3.2','1.3.3')});
   assertRequest(updated.requests[0]);
+  respond(updated.requests[0], core());
   assert.equal(updated.context.RD_JD_CONFIG.jdownloaderEndpoint, configuredProfile.jdownloaderEndpoint);
   assert.ok(Object.isFrozen(updated.context.RD_JD_CONFIG.excludedDomains));
   assert.ok(!JSON.stringify(updated.requests).includes('jd.invalid'));
@@ -591,21 +535,25 @@ test('cancellation, refusal, invalid endpoints and invalid exclusions never part
   assert.equal(h.requests.length,0);
 });
 
-test('in-place migration retains OAuth, exclusions, started core, backup, timestamps, ETag and history', () => {
+test('in-place migration keeps the offline core, OAuth, settings, history and update metadata', () => {
   const values = {
     rdOauthAccessToken:'synthetic-access', rdOauthRefreshToken:'synthetic-refresh', rdOauthClientId:'id',
     rdOauthClientSecret:'synthetic-secret', rdOauthAccessTokenExpiresAt:NOW+HOUR, rdOauthSessionGeneration:'generation',
     'rdJd.recent.v1':{fixture:true}, 'rdJd.display.site.invalid':'compact',
-    [STORAGE.source]:core('7.7.0'),[STORAGE.backup]:core('7.6.3'),[STORAGE.started]:'7.7.0',
+    [STORAGE.source]:core('7.7.0'),
     [STORAGE.lastAttempt]:NOW,[STORAGE.etag]:'cached',[STORAGE.status]:{available:'7.7.0',lastSuccess:NOW}
   };
-  const h = runLoader(values,{configured:false});
+  const h = runLoader({
+    ...values,
+    'rdJdLoader.sharedCore.started.v1':'7.7.0',
+    'rdJdLoader.sharedCore.backup.v1':'retired',
+    [STORAGE.status]:{...values[STORAGE.status], failedVersion:'7.7.1'}
+  }, {configured:false});
   configure(h,[configuredProfile.jdownloaderEndpoint,'example.com']);
   const after = runLoader(h.storage,{configured:false});
   assert.deepEqual(after.runs(),['7.7.0']);
   assert.deepEqual(after.requests,[]);
   assert.deepEqual(structuredClone(Object.fromEntries(after.storage)), { ...values, [PROFILE]:configuredProfile });
-  assert.equal(after.storage.size,Object.keys(values).length+1);
   assert.doesNotMatch(JSON.stringify(h.alerts),/synthetic-|jd\.invalid/);
 });
 
@@ -678,7 +626,7 @@ test('exclusion during the lease delay cancels the check without advancing the r
   assertRequest(runLoader(h.storage, { hostname: 'other.invalid' }).requests[0]);
 });
 
-test('a cold response can populate the shared cache but cannot start or quarantine an excluded build', () => {
+test('a cold response can populate the shared cache but cannot start a core on an excluded or unconfigured page', () => {
   const listeners = [];
   const owner = runLoader({ [PROFILE]: configuredProfile }, { listeners });
   const peer = runLoader(owner.storage, { listeners, hostname: 'other.invalid' });
@@ -687,14 +635,10 @@ test('a cold response can populate the shared cache but cannot start or quaranti
   assert.deepEqual(owner.runs(), []);
   assert.deepEqual(peer.runs(), ['7.2.1']);
   assert.equal(owner.storage.has(STORAGE.lease), false);
-  assert.equal(owner.storage.get(STORAGE.status).failedVersion, undefined);
-  const cold = runLoader({ [PROFILE]: configuredProfile, [STORAGE.backup]: core() });
+  const cold = runLoader({ [PROFILE]: configuredProfile });
   cold.storage.set(PROFILE, null);
-  respond(cold.requests[0], core('7.4.1') + '\nthrow Error("must not run");');
+  respond(cold.requests[0], core('7.4.1'));
   assert.deepEqual(cold.runs(), []);
-  assert.equal(cold.storage.has(STORAGE.started), false);
-  assert.equal(cold.storage.get(STORAGE.backup), core());
-  assert.equal(cold.storage.get(STORAGE.status).failedVersion, undefined);
 });
 
 test('initial download and waiting peers use the last approved profile at execution', () => {
@@ -706,7 +650,7 @@ test('initial download and waiting peers use the last approved profile at execut
   respond(a.requests[0], core());
   for (const h of [a, b]) {
     assert.deepEqual(h.runs(), ['7.2.1']);
-    assert.equal(h.context.__configSeen.jdownloaderEndpoint, movedProfile.jdownloaderEndpoint);
+    assert.equal(h.context.runs[0].config.jdownloaderEndpoint, movedProfile.jdownloaderEndpoint);
   }
   assert.deepEqual(c.runs(), [], 'an initially excluded page never opts itself in');
 });
@@ -727,7 +671,7 @@ test('cold waiters recheck the current profile on status and recover a missed st
     waiting.wake(event);
     waiting.wake('pageshow');
     assert.deepEqual(waiting.runs(), ['7.2.1']);
-    assert.equal(waiting.context.__configSeen.jdownloaderEndpoint, movedProfile.jdownloaderEndpoint);
+    assert.equal(waiting.context.runs[0].config.jdownloaderEndpoint, movedProfile.jdownloaderEndpoint);
     assert.equal(waiting.requests.length, 0);
   }
 });
@@ -753,7 +697,7 @@ test('live startup recovers a missed cache fill once for both identities without
     h.wake('focus');
     h.wake('pageshow');
     assert.deepEqual(h.runs(), ['7.2.1']);
-    assert.equal(h.context.__configSeen.jdownloaderEndpoint, movedProfile.jdownloaderEndpoint);
+    assert.equal(h.context.runs[0].config.jdownloaderEndpoint, movedProfile.jdownloaderEndpoint);
     assert.equal(h.requests.length, 0);
   }
 });

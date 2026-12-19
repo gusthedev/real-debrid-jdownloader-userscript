@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.7.3
+// @version      7.7.4
 // @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '7.7.3';
+  const CORE_VERSION = '7.7.4';
   const loader = globalThis.RD_JD_LOADER;
   const RD_API_BASE = 'https://api.real-debrid.com/rest/1.0';
   const RD_OAUTH_BASE = 'https://api.real-debrid.com/oauth/v2';
@@ -40,32 +40,18 @@
   }
 
   function isDomainOrSubdomain(hostname, domain) {
-    const normalizedDomain = normalizeHostname(domain);
-    return Boolean(normalizedDomain) && (hostname === normalizedDomain || hostname.endsWith(`.${normalizedDomain}`));
+    return hostname === domain || hostname.endsWith('.' + domain);
   }
 
-  function normalizeJDownloaderEndpoint(value) {
-    const url = new URL(String(value || ''));
-    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
-      throw new Error('JDownloader endpoint must use HTTP or HTTPS.');
-    }
-    url.hash = '';
-    return url.href;
-  }
-
-  const loaderConfig = typeof globalThis.RD_JD_CONFIG === 'object' && globalThis.RD_JD_CONFIG
-    ? globalThis.RD_JD_CONFIG
-    : null;
-  let config;
-
+  const loaderConfig = globalThis.RD_JD_CONFIG;
+  let endpoint;
   try {
     if (!loaderConfig) throw new Error('Install this script through its configured loader.');
-    config = Object.freeze({
-      jdownloaderEndpoint: normalizeJDownloaderEndpoint(loaderConfig.jdownloaderEndpoint),
-      excludedDomains: Array.isArray(loaderConfig.excludedDomains)
-        ? loaderConfig.excludedDomains.map(normalizeHostname).filter(Boolean)
-        : []
-    });
+    endpoint = new URL(loaderConfig.jdownloaderEndpoint);
+    if (endpoint.protocol !== 'https:' && endpoint.protocol !== 'http:') {
+      throw new Error('JDownloader endpoint must use HTTP or HTTPS.');
+    }
+    endpoint.hash = '';
   } catch (error) {
     console.error('[RD + JD] Invalid loader configuration.', error);
     return false;
@@ -107,7 +93,9 @@
   ];
 
   const pageHostname = normalizeHostname(location.hostname);
-  const excludedDomains = [...PUBLIC_BLACKLIST, ...config.excludedDomains];
+  const excludedDomains = Array.isArray(loaderConfig.excludedDomains)
+    ? PUBLIC_BLACKLIST.concat(loaderConfig.excludedDomains.map(normalizeHostname).filter(Boolean))
+    : PUBLIC_BLACKLIST;
   if (window.top !== window.self || excludedDomains.some(domain => isDomainOrSubdomain(pageHostname, domain))) {
     return false;
   }
@@ -224,14 +212,13 @@
     return null;
   }
 
-  function requestJDownloader(values, options = {}) {
+  function requestJDownloader(urls, options = {}) {
     const {
       allowEmpty = false,
       source = 'Tampermonkey',
       timeout = REQUEST_TIMEOUT
     } = options;
     // Callers have already validated, deduplicated and reserved these absolute URLs.
-    const urls = values;
     if (!urls.length && !allowEmpty) {
       return Promise.reject(new RequestError('No valid download links were provided to JDownloader.'));
     }
@@ -240,7 +227,7 @@
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
         method: 'POST',
-        url: config.jdownloaderEndpoint,
+        url: endpoint.href,
         headers: {
           Accept: 'text/plain, */*',
           'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'
@@ -248,10 +235,10 @@
         data,
         timeout,
         onload: response => {
-          const finalUrl = String(response.finalUrl || config.jdownloaderEndpoint);
+          const finalUrl = String(response.finalUrl || endpoint.href);
           let stayedOnEndpoint = false;
           try {
-            stayedOnEndpoint = new URL(finalUrl).origin === new URL(config.jdownloaderEndpoint).origin;
+            stayedOnEndpoint = new URL(finalUrl).origin === endpoint.origin;
           } catch {
             // An invalid final URL cannot be trusted as an accepted request.
           }
@@ -270,7 +257,7 @@
               reject(new RequestError('JDownloader received the request but did not accept the download links.', response.status, 'rejected'));
               return;
             }
-            resolve({ status: response.status, finalUrl, interfaceResult });
+            resolve({ status: response.status, interfaceResult });
             return;
           }
           const status = response.status ? `HTTP ${response.status}` : 'an unknown HTTP error';
@@ -585,15 +572,16 @@
     throw new RequestError('Real-Debrid is not connected.');
   }
 
-  async function requestRealDebrid(url, options = {}, authorizationPopup = null) {
+  async function unrestrictLink(link, authorizationPopup) {
     const access = accessGeneration;
     let { accessToken, generation } = await getValidAccessToken(authorizationPopup, access);
+    const data = new URLSearchParams({ link }).toString();
     const send = async token => {
       assertPageAccess(access);
       assertCurrentOAuthOperation(generation);
-      const response = await requestJson(url, {
-        ...options,
-        headers: { ...options.headers, Authorization: `Bearer ${token}` }
+      const response = await requestJson(RD_API_BASE + '/unrestrict/link', {
+        method: 'POST', data,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8', Authorization: `Bearer ${token}` }
       });
       assertCurrentOAuthOperation(generation);
       return { response, generation };
@@ -785,7 +773,8 @@
     return `${minutes}m`;
   }
 
-  function describeOAuthStatus(now = Date.now()) {
+  function describeOAuthStatus() {
+    const now = Date.now();
     const session = readOAuthSession();
     const hasRefreshCredentials = Boolean(session.clientId && session.clientSecret && session.refreshToken);
     const accessTokenIsCurrent = Boolean(session.accessToken && session.expiresAt > now);
@@ -806,10 +795,10 @@
     return 'not connected';
   }
 
-  function describeHostCache(now = Date.now()) {
+  function describeHostCache() {
     const { hosts, updatedAt: lastUpdated } = syncSupportedHosts();
     if (!hosts.length || !lastUpdated) return `empty (${hosts.length} hosts)`;
-    const age = Math.max(0, now - lastUpdated);
+    const age = Math.max(0, Date.now() - lastUpdated);
     const state = age < HOST_CACHE_MAX_AGE ? 'fresh' : 'stale';
     return `${state} (${hosts.length} hosts; updated ${new Date(lastUpdated).toLocaleString()}, ${formatDuration(age)} ago)`;
   }
@@ -823,11 +812,10 @@
   async function showConnectionStatus() {
     const access = accessGeneration;
     if (loader?.canSendToJD?.() === false) return notify('JDownloader settings changed. Reload before testing.');
-    const endpointUrl = new URL(config.jdownloaderEndpoint);
     const lines = [
       `Real-Debrid OAuth: ${describeOAuthStatus()}`,
       `Supported-host cache: ${describeHostCache()}`,
-      `JDownloader endpoint hostname: ${endpointUrl.host}`,
+      `JDownloader endpoint hostname: ${endpoint.host}`,
       'JDownloader check: checking…'
     ];
     lines.push('Core ' + CORE_VERSION + ' · Live host sync ' + (typeof GM_addValueChangeListener === 'function' ? 'enabled' : 'unavailable'));
@@ -848,11 +836,10 @@
   const controlsByButton = new WeakMap();
   const owners = new WeakMap();
   const instance = operationId();
-  const hasPanel = typeof document.createElement('div').attachShadow === 'function';
   const siteKey = 'rdJd.display.' + pageHostname;
   const canShare = Boolean(globalThis.crypto?.subtle && typeof TextEncoder === 'function');
   let display = readDisplay();
-  let recent = canShare ? readRecent() : new Map();
+  let recent = new Map();
   let expiryTimer;
   let panel;
   let lastPage = location.href;
@@ -971,15 +958,14 @@
   }
 
   function currentTarget(link) {
-    if (!isAnchorNode(link) || !link.isConnected || !link.hasAttribute('href') ||
-        (link.getAttribute && !link.getAttribute('href')?.trim())) return '';
+    if (!link.isConnected || !link.getAttribute('href')?.trim()) return '';
     const url = webUrl(link.href, location.href);
     return url && supportedHost(url.hostname) ? url.href : '';
   }
 
   function currentPair(pair) {
     return injectedControls.get(pair.link) === pair && pair.link.nextSibling === pair.container &&
-      pair.container.isConnected && currentTarget(pair.link) === pair.url;
+      pair.container.isConnected && currentTarget(pair.link) === pair.group.url;
   }
 
   function visible(link) {
@@ -994,8 +980,8 @@
     return false;
   }
 
-  function pageLinks() {
-    return [...groups.values()].filter(group => group.pairs.size && present(group));
+  function pageLinks(includeHidden = true) {
+    return [...groups.values()].filter(group => present(group, includeHidden));
   }
 
   function readyToSend(group) {
@@ -1007,7 +993,7 @@
     const canSend = () => pageAllowed(access) && loader?.canSendToJD?.() !== false;
     if (!canSend()) return notify('JDownloader settings changed. Reload before sending.');
     const matches = group => single ? currentPair(single) : present(group, hidden.has(group.url));
-    if (!batch.length || batch.some(g => !matches(g) || g.pending || jdState(g) === 'sending')) {
+    if (!batch.length || batch.some(g => !matches(g) || jdState(g) === 'sending')) {
       notify('Links changed or are already being sent. Review the selection.');
       return;
     }
@@ -1086,9 +1072,9 @@
       openPanel('select');
       return;
     }
-    const links = pageLinks().filter(group => readyToSend(group) && present(group, false));
+    const links = pageLinks(false).filter(readyToSend);
     if (!links.length) return notify('No unique Real-Debrid-supported links were found on this page.');
-    const caution = pathCaution(organizeLinks(links, false));
+    const caution = pathCaution(organizeLinks(links));
     if (window.confirm(caution + 'Send ' + links.length + ' unique supported links to JDownloader?')) await sendGroups(links);
   }
 
@@ -1109,11 +1095,7 @@
     if (reuse && group.files && group.identity === currentOAuthGeneration()) {
       return { files: group.files, generation: group.identity };
     }
-    const { response, generation } = await requestRealDebrid(RD_API_BASE + '/unrestrict/link', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-      data: new URLSearchParams({ link: group.url }).toString()
-    }, popup);
+    const { response, generation } = await unrestrictLink(group.url, popup);
     assertCurrentOAuthOperation(generation);
     if (identity !== undefined && identity !== generation) {
       throw new RequestError('The account changed. Restart this batch.');
@@ -1123,11 +1105,11 @@
     return { files, generation };
   }
 
-  function downloadPage(popup, files, title, failures = []) {
+  function downloadPage(popup, files, failures) {
     const doc = popup.document;
     doc.title = 'Real-Debrid downloads';
     const heading = doc.createElement('h1');
-    heading.textContent = title;
+    heading.textContent = files.length + ' unlocked ' + (files.length === 1 ? 'file' : 'files');
     heading.style.cssText = 'font-size:24px;letter-spacing:-.5px;margin:0 0 10px';
     const status = doc.createElement('p');
     status.setAttribute('role', 'status');
@@ -1189,13 +1171,12 @@
 
   async function showMultipleDownloads(popup, files, {
     auto = false, sent = new Set(), failures = [], identity = currentOAuthGeneration(), valid
-  } = {}) {
+  }) {
     const access = accessGeneration;
     if (files.length > 1 && typeof URL.createObjectURL === 'function') await prepareResultsDocument(popup);
     assertCurrentOAuthOperation(identity);
     if (!pageAllowed(access) || popup.closed || !valid()) throw new RequestError('Download cancelled or link changed.');
-    const view = downloadPage(popup, files, files.length + ' unlocked ' + (files.length === 1 ? 'file' : 'files'), failures);
-    const { doc, actions, start, status } = view;
+    const { doc, actions, start, status } = downloadPage(popup, files, failures);
     for (const { link } of actions) {
       link.addEventListener('click', event => {
         if (!pageAllowed(access)) event.preventDefault();
@@ -1247,7 +1228,7 @@
         ' Check your browser’s Downloads. If a file was blocked, use its link below.';
     };
     start.addEventListener('click', event => {
-      if (event.isTrusted !== false) void run().catch(() => {
+      if (event.isTrusted) void run().catch(() => {
         status.textContent = 'Use the individual file links below to continue.';
       });
     });
@@ -1274,7 +1255,6 @@
   }
 
   async function reserve(batch, local, claim, reviewed) {
-    if (!canShare) return true;
     await Promise.all(batch.map(g => g.ready));
     const entries = batch.map(group => ({ key: claimKey(group, local) })).filter(entry => entry.key);
     if (!entries.length) return true;
@@ -1369,7 +1349,7 @@
     const files = new Map();
     const failures = [];
     const completed = new Map();
-    const failed = [];
+    const failed = new Set();
     const previousState = new Map(batch.map(group => [group, group.rd]));
     const startedAs = currentOAuthGeneration();
     const claim = {};
@@ -1405,7 +1385,7 @@
           if (single || popup.closed || /cancelled|account changed/i.test(reason.message) ||
               reason.status === 429 || !readOAuthSession().accessToken) throw reason;
           failures.push(describeLink(group));
-          failed.push(group);
+          failed.add(group);
         }
       }
       if (identity !== undefined) assertCurrentOAuthOperation(identity);
@@ -1430,7 +1410,6 @@
             'Real-Debrid could not unlock this link. Check the connection or retry.', true);
     } finally {
       if (renewal !== undefined) window.clearInterval(renewal);
-      const rejected = new Set(failed);
       const generation = currentOAuthGeneration();
       let paused = 0;
       for (const group of batch) {
@@ -1450,7 +1429,7 @@
             paused++;
           }
         } else if ((reviewed && previous) || previous === 'paused') group.rd = previous;
-        else group.rd = rejected.has(group) || error ? 'failed' : previous;
+        else group.rd = failed.has(group) || error ? 'failed' : previous;
         record(group, 'RD');
       }
       finishClaim(claim, 'accepted', [...requested]);
@@ -1468,15 +1447,14 @@
   function isElementNode(node) {
     return Boolean(node && node.nodeType === 1
       && typeof node.matches === 'function'
-      && typeof node.querySelectorAll === 'function'
-      && typeof node.contains === 'function');
+      && typeof node.querySelectorAll === 'function');
   }
 
   function isAnchorNode(node) {
     return isElementNode(node)
       && typeof node.tagName === 'string' && node.tagName.toLowerCase() === 'a'
       && typeof node.href === 'string'
-      && typeof node.hasAttribute === 'function'
+      && typeof node.getAttribute === 'function'
       && typeof node.after === 'function';
   }
 
@@ -1552,7 +1530,7 @@
   function handleClick(event) {
     event.preventDefault();
     event.stopPropagation();
-    if (event.isTrusted === false || !pageAllowed()) return;
+    if (!event.isTrusted || !pageAllowed()) return;
     const button = event.currentTarget;
     const pair = controlsByButton.get(button);
     if (!pair || button.disabled) return;
@@ -1577,7 +1555,7 @@
     if (suspended || !isAnchorNode(link)) return;
     const url = currentTarget(link);
     const existing = injectedControls.get(link);
-    if (existing && existing.url === url && existing.container.children[0] === existing.rd &&
+    if (existing && existing.group.url === url && existing.container.children[0] === existing.rd &&
         existing.container.children[1] === existing.jd) {
       if (link.nextSibling !== existing.container) link.after(existing.container);
       return;
@@ -1594,7 +1572,7 @@
     container.dataset.rdJdControls = 'true';
     container.dataset.rdJdOwner = instance;
     const group = groupFor(url);
-    const pair = { container, link, url, group };
+    const pair = { container, link, group };
     pair.rd = actionButton(pair);
     pair.jd = actionButton(pair);
     group.pairs.add(pair);
@@ -1803,7 +1781,7 @@
     button.type = 'button';
     button.addEventListener('click', event => {
       event.stopPropagation();
-      if (event.isTrusted !== false && pageAllowed()) callback();
+      if (event.isTrusted && pageAllowed()) callback();
     });
     return button;
   }
@@ -1822,9 +1800,9 @@
 
   function describeLink(group) {
     const anchor = [...group.pairs].find(currentPair)?.link;
-    const url = new URL(group.url);
     let name = anchor?.textContent?.trim().replace(/\s+/g, ' ');
     if (!name || /^https?:/i.test(name)) {
+      const url = new URL(group.url);
       name = url.pathname.split('/').filter(Boolean).pop() || url.hostname;
       try { name = decodeURIComponent(name); } catch { /* Display original path component. */ }
     }
@@ -1902,7 +1880,6 @@
       const pending = status.available && status.available !== CORE_VERSION;
       detail('Available version ' + (status.available || 'unknown') + (pending ? ' · Reload to use it' : ''));
       detail('Last successful check ' + (status.lastSuccess ? new Date(status.lastSuccess).toLocaleString() : 'pending'));
-      if (status.failedVersion) detail('Rolled back after ' + status.failedVersion + ' failed to start.');
     } else {
       detail('Update your local loader to 1.2.0 or later to see available updates and check times.');
     }
@@ -2024,18 +2001,18 @@
     const start = path.lastIndexOf('/') + 1;
     let tail = path.slice(start);
     try { tail = decodeURIComponent(tail); } catch { /* Use the encoded name. */ }
-    for (const candidate of [tail, describeLink(group)]) {
+    const parse = candidate => {
       const filename = candidate.replace(/\.html?$/i, '').trim();
       const part = /^(.+?)[._ -]+part[._ -]?(\d{1,6})\.(rar|zip|7z)$/i.exec(filename);
-      const volume = /^(.+?)\.(zip|7z|rar)\.(\d{3,6})$/i.exec(filename);
-      if (!part && !volume) continue;
+      const volume = !part && /^(.+?)\.(zip|7z|rar)\.(\d{3,6})$/i.exec(filename);
+      if (!part && !volume) return null;
       const stem = (part || volume)[1];
       const number = Number(part ? part[2] : volume[3]);
-      if (!number) continue;
+      if (!number) return null;
       const suffix = part ? 'part.' + part[3] : volume[2] + '.volume';
       return { stem, key: (stem + '.' + suffix).toLowerCase(), number, parent: path.slice(0, start) };
-    }
-    return null;
+    };
+    return parse(tail) || parse(describeLink(group));
   }
 
   const PATH_WARNING = 'Parts use different folders or file IDs. Check that they belong to the same archive.';
@@ -2044,7 +2021,7 @@
     return bundles.some(b => b.mixedParents) ? PATH_WARNING + '\n\n' : '';
   }
 
-  function organizeLinks(links, local = panel?.local) {
+  function organizeLinks(links) {
     const hosts = new Map();
     const mirrors = new Map();
     for (const group of links) {
@@ -2074,27 +2051,18 @@
         const { highest, bundles: copies } = mirrors.get(key);
         const numbers = new Set(items.map(item => item.part));
         bundle.mirrored = copies.size > 1;
-        bundle.ambiguous = numbers.size !== items.length;
         const missing = [];
         for (let i = 1; i <= highest && missing.length < 5; i++) {
           if (!numbers.has(i)) missing.push(i);
         }
         bundle.warning = [
           missing.length ? 'Missing ' + missing.join(', ') + (highest - numbers.size > missing.length ? '…' : '') : '',
-          bundle.ambiguous ? 'Repeated part numbers' : ''
+          numbers.size !== items.length ? 'Repeated part numbers' : ''
         ].filter(Boolean).join(' · ');
       }
       bundle.links = items.map(item => item.group);
-      bundle.available = bundle.links.filter(g => eligible(g, local) && present(g, false));
     }
     return bundles;
-  }
-
-  function defaultSelection() {
-    const links = organizeLinks(pageLinks())
-      .filter(b => !b.mirrored && !b.warning && !b.mixedParents)
-      .flatMap(b => b.available);
-    return new Map(links.map(group => [group.url, 'auto']));
   }
 
   function downloadAgain(bundle) {
@@ -2104,7 +2072,7 @@
     const caution = uncertain ? 'A previous request is uncertain. Check Downloads first.\n\n' : '';
     if (!window.confirm(pathCaution([bundle]) + caution + 'Download all ' + links.length + ' parts of ' + name +
         ' from ' + host + ' locally again?\n\nThis includes previously requested parts and may create duplicate files.')) return;
-    const current = organizeLinks(pageLinks(), true).find(b => b.host === host && b.key === bundle.key);
+    const current = organizeLinks(pageLinks()).find(b => b.host === host && b.key === bundle.key);
     if (!current || current.warning || current.links.length !== links.length ||
         current.links.some((g, i) => g !== links[i] || !present(g, false))) {
       refreshPanel();
@@ -2113,7 +2081,7 @@
     void downloadLocally(links, { reviewed });
   }
 
-  function renderBundles(body, bundles, selecting, selected) {
+  function renderBundles(body, bundles, selected, visibleLinks) {
     const grouped = bundles.filter(b => b.key || (bundles.length > 1 && b.items.length > 1));
     if (!grouped.length) return;
     const overview = element('div', 'bundles');
@@ -2126,7 +2094,7 @@
       const info = metadata(host + ' · ' + label, name || 'Other links');
       const warnings = [warning, bundle.mixedParents && PATH_WARNING].filter(Boolean);
       if (warnings.length) info.append(element('div', 'warn state', warnings.join(' · ')));
-      const picked = selecting ? bundle.links.filter(group => selected.has(group)).length : 0;
+      const picked = selected.size && bundle.links.filter(group => selected.has(group)).length;
       if (picked) {
         line.classList.add('picked');
         info.append(element('div', 'ok state', '✓ ' + picked + ' selected'));
@@ -2142,7 +2110,7 @@
       choose.setAttribute('aria-label', 'Select only ' + host + (name ? ' ' + name : ''));
       actions.append(choose);
       if (!warning) {
-        const paused = local ? bundle.links.filter(g => canResume(g) && present(g, false)) : [];
+        const paused = local ? bundle.links.filter(g => canResume(g) && visibleLinks.has(g)) : [];
         const resume = paused.length > 0;
         const batch = resume ? paused : available;
         const verb = resume ? 'Resume ' : local ? 'Download ' : 'Send ';
@@ -2156,7 +2124,7 @@
         send.setAttribute('aria-label', verb + batch.length + ' from ' + host + (name ? ' for ' + name : ''));
         actions.append(send);
         if (local && name && total > 1 && available.length < total &&
-            bundle.links.every(g => present(g, false) && localState(g) !== 'unlocking')) {
+            bundle.links.every(g => visibleLinks.has(g) && localState(g) !== 'unlocking')) {
           info.append(element('div', 'state', 'Download Again includes all ' + total + ' parts.'));
           const again = command('Download Again', () => downloadAgain(bundle));
           again.setAttribute('aria-label', 'Download Again · All ' + total + ' parts of ' + name + ' from ' + host);
@@ -2168,25 +2136,34 @@
       overview.append(line);
     }
     body.append(overview);
-    if (selecting && grouped.some(b => b.mirrored)) panel.hint.textContent = 'Choose one mirror to avoid downloading the same parts twice.';
+    if (panel.view === 'select' && grouped.some(b => b.mirrored)) panel.hint.textContent = 'Choose one mirror to avoid downloading the same parts twice.';
   }
 
-  function linksView(body, input) {
-    const bundles = organizeLinks(input);
-    const links = bundles.flatMap(b => b.links);
-    const parts = new Map(bundles.flatMap(b => b.items.map(item => [item.group, item.part])));
+  function linksView(body, selectDefaults) {
+    const bundles = organizeLinks(pageLinks());
     const selecting = panel.view === 'select';
-    const available = bundles.flatMap(b => b.available);
-    // A page can add another part while the panel is open. Only revoke automatic picks.
+    // Share one visibility snapshot within this render. Dispatch checks the live page again.
+    const visibleLinks = new Set();
+    const selected = new Set();
     for (const bundle of bundles) {
-      if (!bundle.mixedParents) continue;
-      for (const { url } of bundle.links) {
-        if (panel.chosen.get(url) === 'auto') panel.chosen.delete(url);
+      bundle.available = [];
+      const auto = selectDefaults && !bundle.mirrored && !bundle.warning && !bundle.mixedParents;
+      for (const group of bundle.links) {
+        const { url } = group;
+        const shown = present(group, false);
+        if (shown) visibleLinks.add(group);
+        // A page can add another part while the panel is open. Preserve explicit picks.
+        if (bundle.mixedParents && panel.chosen.get(url) === 'auto') panel.chosen.delete(url);
+        if (!eligible(group, panel.local)) continue;
+        if (shown) {
+          bundle.available.push(group);
+          if (auto) panel.chosen.set(url, 'auto');
+        }
+        if (selecting && panel.chosen.has(url) && (shown || panel.hidden.has(url))) selected.add(group);
       }
     }
-    const selected = new Set(links.filter(group => eligible(group, panel.local) && panel.chosen.has(group.url) &&
-      (present(group, false) || panel.hidden.has(group.url))));
     if (selecting) {
+      const available = bundles.flatMap(b => b.available);
       const bar = element('div', 'bar');
       const label = element('label');
       const count = available.filter(g => panel.chosen.has(g.url)).length;
@@ -2210,22 +2187,22 @@
       panel.batch = [...selected];
       panel.hint.textContent = panel.local ? 'Files open in one Real-Debrid results tab.' : 'Accepted and uncertain sends are skipped.';
     }
-    renderBundles(body, bundles, selecting, selected);
-    if (!links.length) body.append(element('p', 'blank', 'No supported links on this page.'));
-    for (const group of links) {
+    renderBundles(body, bundles, selected, visibleLinks);
+    if (!bundles.length) body.append(element('p', 'blank', 'No supported links on this page.'));
+    for (const { group, part } of bundles.flatMap(b => b.items)) {
       const row = element('div', 'row');
       const title = describeLink(group);
-      const hidden = !present(group, false);
+      const hidden = !visibleLinks.has(group);
       const detail = [new URL(group.url).hostname];
-      if (parts.get(group)) detail.push('Part ' + parts.get(group));
+      if (part) detail.push('Part ' + part);
       if (group.pairs.size > 1) detail.push(group.pairs.size + ' copies');
       if (hidden) detail.push('Hidden on page');
       const meta = metadata(title, detail.join(' · '));
-      const jd = jdState(group);
-      const rd = localState(group);
-      const state = [rd ? 'Local · ' + rd : '', jd ? 'JD ' + (jd === 'unknown' ? 'delivery unknown' : jd) : ''].filter(Boolean).join(' · ');
-      if (state && selecting) meta.append(element('div', 'state ' + (/failed|unknown/.test(state) ? 'warn' : 'ok'), state));
       if (selecting) {
+        const jd = jdState(group);
+        const rd = localState(group);
+        const state = [rd ? 'Local · ' + rd : '', jd ? 'JD ' + (jd === 'unknown' ? 'delivery unknown' : jd) : ''].filter(Boolean).join(' · ');
+        if (state) meta.append(element('div', 'state ' + (/failed|unknown/.test(state) ? 'warn' : 'ok'), state));
         const label = element('label');
         const box = checkBox('Select ' + title, selected.has(group), value => {
           if (value) {
@@ -2262,7 +2239,7 @@
     }
   }
 
-  function refreshPanel() {
+  function refreshPanel(selectDefaults = false) {
     if (suspended || !panel) return;
     if (lastPage !== location.href) {
       lastPage = location.href;
@@ -2304,7 +2281,7 @@
     } else if (view === 'history') {
       panel.hint.textContent = 'Reset makes a link available again. Downloads on disk are kept.';
       historyView(body);
-    } else linksView(body, pageLinks());
+    } else linksView(body, selectDefaults);
     if (active >= 0) controls()[active]?.focus({ preventScroll: true });
     body.scrollTop = scroll;
   }
@@ -2313,7 +2290,7 @@
     if (!panel || !pageAllowed()) return;
     panel.view = view;
     if (view === 'select') {
-      panel.chosen = defaultSelection();
+      panel.chosen.clear();
       panel.hidden.clear();
     }
     panel.notice.hidden = true;
@@ -2323,7 +2300,7 @@
       panel.dialog.showModal();
     }
     panel.body.scrollTop = 0;
-    refreshPanel();
+    refreshPanel(view === 'select');
     panel.tabs.get(view).focus();
   }
 
@@ -2424,15 +2401,15 @@
       setMode(readDisplay());
       syncRecent();
     });
-    window.addEventListener('popstate', refreshPanel);
-    window.addEventListener('hashchange', refreshPanel);
+    for (const event of ['popstate', 'hashchange']) window.addEventListener(event, () => refreshPanel());
     loader?.onStatusChange?.(() => {
       if (dialog.open && panel.view === 'settings') refreshPanel();
     });
     if (typeof GM_addValueChangeListener === 'function') {
       GM_addValueChangeListener(STORAGE.oauthGeneration, () => {
+        const generation = currentOAuthGeneration();
         for (const group of groups.values()) {
-          if (group.files && group.identity !== currentOAuthGeneration()) {
+          if (group.files && group.identity !== generation) {
             group.files = null;
             group.rd = '';
             updateGroup(group, false);
@@ -2443,7 +2420,6 @@
       GM_addValueChangeListener(siteKey, (_k, _old, _new, remote) => { if (remote) setMode(readDisplay()); });
       if (canShare) GM_addValueChangeListener(LEDGER_KEY, (_k, _old, _new, remote) => { if (remote) syncRecent(); });
     }
-    syncRecent(true);
   }
 
   function connectFromMenu() {
@@ -2509,18 +2485,19 @@
     GM_registerMenuCommand('Show status and test JDownloader endpoint', showConnectionStatus);
   }
 
-  // Report synchronous startup failures to the loader. A skipped page or a
-  // transient supported-host outage says nothing about the new build.
   registerMenuCommands();
   if (!document.body) return false;
-  if (hasPanel) {
+  if (typeof document.body.attachShadow === 'function') {
     try { installPanel(); } catch {
       console.warn('[RD + JD] Panel unavailable. Using inline controls.');
     }
+  }
+  // Read the ledger once, including when only inline controls are available.
+  try { syncRecent(true); } catch {
+    console.warn('[RD + JD] Could not load recent download status.');
   }
   startObserver();
   loader?.onAccessChange?.(setPageAccess);
   startSupportedHostsSync();
   loadSupportedHosts().catch(error => console.error('[RD + JD] Initialization failed.', error));
-  return true;
 })();
