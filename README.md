@@ -2,7 +2,7 @@
 
 This repository contains the shared, endpoint-free core for a Tampermonkey userscript that adds Real-Debrid and JDownloader buttons beside supported host links. JDownloader success is shown only after its configured endpoint returns HTTP 2xx and the Flash interface reports `success`.
 
-## Downloading with shared core 7.7.7
+## Downloading with shared core 7.7.8
 
 **Download** unlocks the link with Real-Debrid and opens it locally. **Send to JD** sends the original supported URL to JDownloader. Each destination tracks its own results. A JDownloader send never prevents a local download.
 
@@ -32,7 +32,7 @@ Reset and Clear History keep active requests, downloaded files, settings and acc
 - The public core contains no personal JDownloader hostname, password, OAuth token, generated client secret, or account credential.
 - The Real-Debrid client ID in the core is the public client ID that Real-Debrid documents for open-source apps.
 - Per-user OAuth credentials and tokens are generated during authorization and remain in Tampermonkey storage in the browser.
-- Loader **1.3.3** stores the endpoint, authorized hostname and private exclusions under `rdJdLoader.profile.v1` in the existing script's Tampermonkey storage. Treat storage and backups as private. The public update URLs contain no settings.
+- The loader stores the endpoint, authorized hostname and private exclusions under `rdJdLoader.profile.v1` in the existing script's Tampermonkey storage. Treat storage and backups as private. The public update URLs contain no settings.
 
 ## Upgrade an installed loader in place
 
@@ -59,7 +59,7 @@ Install the [standard loader](https://raw.githubusercontent.com/gusthedev/real-d
 
 ## Changes in open tabs
 
-Reload older tabs once to run **loader 1.3.3 and core 7.7.7** together. The loader guards API requests even with a cached older core. The new core also guards browser downloads, pending actions and controls. Both loader identities keep their existing settings and OAuth sessions.
+After Tampermonkey updates the existing script and the shared core is cached, reload older tabs once to run **loader 1.3.4 and core 7.7.8** together. The loader guards API requests even with a cached older core. The core also guards browser downloads, pending actions and controls. Both loader identities keep their existing settings and OAuth sessions.
 
 - Adding an exclusion hides the controls and stops new requests on the domain and its subdomains as soon as the change is visible to that tab. A missing or invalid profile also blocks requests. The loader checks storage before starting the core and before sending requests. It rechecks on settings notifications, page restoration, focus and return to a visible tab. There is no polling.
 - Downloads already handed to the browser or JDownloader continue. An outstanding token refresh can save rotated credentials. An update already in flight can populate the shared cache without starting the core on an excluded page. Excluding a page cannot retract links already revealed.
@@ -76,13 +76,14 @@ After the first successful download, the loader starts the cached core immediate
 
 - Tabs in one installation share a short reservation and recheck it after 100 ms before requesting an update. The reservation expires after 20 seconds if a tab disappears. Coordination is best effort because Tampermonkey storage can propagate late. Separate browsers and profiles check independently.
 - Press **Option/Alt + Shift + J** and open **Settings** to see the loader and active core running in this tab. The loader version comes from Tampermonkey and shows as **unknown** if unavailable. **Available core** shows the version cached for the next page load. Only a validated download or a 304 with a usable cache advances the last successful check time. A new version never replaces a running tab's controls or interrupts its downloads.
-- Starting with core **7.7.7**, Settings shows **Loader 1.3.3 installed · Reload this tab to use it.** when, for example, this tab runs 1.3.2 and another eligible page runs 1.3.3 in the same installation. Both tabs need the feature. Wait for active downloads to finish before reloading. A GitHub release alone never triggers this notice.
+- **Check loader now** looks up the latest public loader version in this tab. Opening Settings also checks automatically at most once an hour per installation. The manual button bypasses that interval. The loader requests only [the version file](loader-version.txt) through GitHub's Contents API without cookies, page details, endpoint settings or OAuth credentials. It never runs the response. The check does not install updates, reload pages or start a background timer to poll GitHub.
+- **Available** means a newer version is published on `main`. Use Tampermonkey's script update check if needed. **Installed** means the browser reported a newer loader locally. An open tab may keep its original metadata until a page loads the updated script. Once downloads finish, reloading the same tab shows the version actually running. No second tab is required.
 - The loader validates metadata, semantic version and syntax before replacing its only cached core. A failed check or invalid response leaves the existing copy intact. A damaged cache requires a fresh download.
 - If startup throws, the loader avoids a second start on that page. It removes the failing cached source and ETag if they are still current and saves a short build fingerprint. Automatic checks skip the same failing response. A different valid build can recover on the next eligible check. Until then, offline startup is unavailable. For a one-time retry after a temporary failure, choose **Check for shared-core updates now**, confirm the retry and reload. No backup source is stored.
 
 ## Stored values
 
-The core shares only the loader version and Tampermonkey's modification time for this notice under `rdJd.loaderRelease.v1`. It compares stable three-part versions numerically. When modification times are missing or tied, the highest observed version wins, so a manual downgrade can leave a stale notice. The feature makes no network requests.
+The core shares the locally observed loader version and Tampermonkey's modification time under `rdJd.loaderRelease.v1`. It compares stable three-part versions numerically. When modification times are missing or tied, the highest observed version wins, so a manual downgrade can leave a stale notice. The separate `rdJd.publishedLoader.v1` record holds a short check reservation, the last attempt time, failure status and last valid public version. A failed check leaves the previous version labeled as the last known release.
 
 The loader keeps one source, its ETag, the last attempt time, a short update reservation and the last successful check's version and timestamp under `rdJdLoader.sharedCore.*.v1`. On an allowed page with a valid profile, loader 1.3.3 removes the old backup, startup marker and failed-version field. The active cache, pairing, private settings and history stay in place.
 
@@ -135,7 +136,7 @@ Removed anchors and their injected buttons are reconciled in the existing 150 ms
 
 Development requires Node.js `>=26.13.1`. Use the version pinned in `.node-version` to match CI.
 
-Edit the standard loader first and run `node scripts/compat-loader.cjs` to regenerate the second identity. Tests check that the release files differ only in identity and update URLs.
+Edit the standard loader first and run `node scripts/compat-loader.cjs` to regenerate the second identity and `loader-version.txt`. Tests check that both loader headers match the published version and that the scripts differ only in identity and update URLs.
 
 Install the locked test dependencies and run the Node suite. jsdom is used only for development. The userscript has no runtime package dependencies.
 

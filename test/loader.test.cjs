@@ -50,7 +50,9 @@ function runLoader(storageValues = {}, {
     window: {
       document, addEventListener: events.addEventListener.bind(events),
       alert: message => alerts.push(String(message)),
+      clearTimeout,
       setTimeout(callback, delay) {
+        if (delay === 15000) return setTimeout(callback, delay);
         assert.equal(delay, 100);
         if (timers) timers.push(callback);
         else callback();
@@ -466,7 +468,9 @@ test('both existing identities use matching native release URLs and equivalent l
     const url = 'https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader' + suffix + '.user.js';
     assert.deepEqual(fields('name'), [name]);
     assert.deepEqual(fields('namespace'), [namespace]);
-    assert.deepEqual(fields('version'), ['1.3.3']);
+    const published = fs.readFileSync(path.join(__dirname, '..', 'loader-version.txt'), 'utf8').trim();
+    assert.match(published, /^\d+\.\d+\.\d+$/);
+    assert.deepEqual(fields('version'), [published]);
     assert.deepEqual(fields('updateURL'), [url]);
     assert.deepEqual(fields('downloadURL'), [url]);
     assert.deepEqual(fields('connect'), ['api.github.com', 'api.real-debrid.com']);
@@ -509,7 +513,7 @@ test('explicit configuration survives replacement and normalizes domain boundari
     assert.equal(tab.requests.length, 0);
     assert.equal(tab.context.RD_JD_CONFIG, undefined);
   }
-  const updated = runLoader(h.storage, {configured:false, hostname:'notexample.com', script:loaderSource.replace('1.3.3','1.3.4')});
+  const updated = runLoader(h.storage, {configured:false, hostname:'notexample.com', script:loaderSource.replace('1.3.4','1.3.5')});
   assertRequest(updated.requests[0]);
   respond(updated.requests[0], core());
   assert.equal(updated.context.RD_JD_CONFIG.jdownloaderEndpoint, configuredProfile.jdownloaderEndpoint);
@@ -591,6 +595,58 @@ test('cached builds cannot accidentally redirect JD, pass OAuth to JD or submit 
 
 const excludedProfile = { ...configuredProfile, excludedDomains: ['page.invalid'] };
 const movedProfile = { ...configuredProfile, authorizedHost: 'new.invalid', jdownloaderEndpoint: 'https://new.invalid/add' };
+
+test('loader checks only the public version file and cannot forward profile data or run a response', async () => {
+  const h = runLoader({ [PROFILE]: configuredProfile, [STORAGE.source]: core(), [STORAGE.lastAttempt]: NOW,
+    rdOauthAccessToken: 'synthetic-token' });
+  const check = h.context.RD_JD_LOADER.fetchLoaderVersion;
+  const url = SHARED_SCRIPT_URL.replace('real-debrid-jdownloader.user.js', 'loader-version.txt');
+  const before = new Map(h.storage);
+  const result = check({ url: configuredProfile.jdownloaderEndpoint, headers: { Authorization: 'synthetic-token' } });
+  const [req] = h.requests;
+  assert.equal(req.url, url);
+  assert.equal(req.method, 'GET');
+  assert.equal(req.redirect, 'error');
+  assert.equal(req.anonymous, true);
+  assert.equal(req.nocache, true);
+  assert.equal(req.headers.Accept, 'application/vnd.github.raw+json');
+  assert.doesNotMatch(JSON.stringify(req), /jd\.invalid|page\.invalid|synthetic-token|Authorization/);
+  respond(req, '1.3.10\n');
+  assert.equal(await result, '1.3.10');
+  for (const response of [
+    { status: 404 }, { finalUrl: 'https://other.example/' }, { responseText: 'globalThis.runs.push(1)' },
+    { responseText: '1.3.10\n2.0.0' }, { responseText: ' '.repeat(5000) + '1.3.10' }, { responseText: '1.03.10' }
+  ]) {
+    const promise = check();
+    h.requests.at(-1).onload({status:200, responseText:'1.3.10', ...response});
+    assert.equal(await promise, null);
+  }
+  const pending = check();
+  h.storage.set(PROFILE, excludedProfile);
+  respond(h.requests.at(-1), '1.3.11');
+  assert.equal(await pending, null);
+  const count = h.requests.length;
+  assert.equal(await check(), null);
+  assert.equal(h.requests.length, count);
+  h.storage.set(PROFILE, configuredProfile);
+  assert.deepEqual(h.storage, before);
+  assert.deepEqual(h.runs(), ['7.2.1']);
+});
+
+test('a stalled version lookup ends even if the request ignores the browser timeout', async () => {
+  const h = runLoader({ [STORAGE.source]: core(), [STORAGE.lastAttempt]: NOW });
+  let expire, aborted = false;
+  h.context.window.setTimeout = (fn, ms) => { assert.equal(ms, 15000); expire = fn; };
+  h.context.GM_xmlhttpRequest = req => {
+    h.requests.push(req);
+    return { abort() { aborted = true; } };
+  };
+  const result = h.context.RD_JD_LOADER.fetchLoaderVersion();
+  expire();
+  assert.equal(aborted, true);
+  respond(h.requests[0], '2.0.0');
+  assert.equal(await result, null);
+});
 
 test('live profile blocks all new API calls and old core menus even without a storage event', () => {
   const source = core() + `

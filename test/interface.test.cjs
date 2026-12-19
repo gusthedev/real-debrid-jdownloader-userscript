@@ -232,10 +232,12 @@ test('timeouts are uncertain, rejected requests are retryable, and failures neve
 });
 
 const loaderKey = 'rdJd.loaderRelease.v1';
+const publishedKey = 'rdJd.publishedLoader.v1';
 const loaderInfo = (version, lastModified) => ({ version: '5.4.0', script: { version, lastModified } });
 
 test('Settings keeps each tab’s loader and active core separate from shared updates', async t => {
   const shared = liveStorage();
+  shared.data.set(publishedKey, { version: '1.3.3', lastAttempt: Date.now() });
   const prefix = 'rdJdLoader.sharedCore.';
   const a = await page(t, sample, shared, { script: loader, info: loaderInfo('1.3.2') });
   const b = await page(t, sample, shared, { script: loader, info: loaderInfo('1.3.3') });
@@ -243,7 +245,7 @@ test('Settings keeps each tab’s loader and active core separate from shared up
     tab.key('KeyJ');
     tab.click(tab.action('Settings'));
     assert.match(tab.get('section').textContent, /Available core unknown/);
-    assert.match(tab.get('section').textContent, /Last successful check pending/);
+    assert.match(tab.get('section').textContent, /Last successful core check pending/);
     assert.equal(tab.requests.length, 0);
   }
   // Trigger the hourly check in a third page. No live repository or network.
@@ -261,7 +263,7 @@ test('Settings keeps each tab’s loader and active core separate from shared up
     assert.ok(text.includes('Loader ' + running + ' · Active core ' + version));
     assert.equal(text.includes('Loader 1.3.3 installed · Reload this tab'), tab === a);
     assert.ok(text.includes('Available core ' + update + ' · Reload to use it'));
-    assert.ok(text.includes('Last successful check ' + new Date(shared.data.get(prefix + 'status.v1').lastSuccess).toLocaleString()));
+    assert.ok(text.includes('Last successful core check ' + new Date(shared.data.get(prefix + 'status.v1').lastSuccess).toLocaleString()));
     assert.equal(tab.d.querySelectorAll(controls).length, 1);
   }
   const next = await page(t, sample, shared, { script: loader, info: loaderInfo('1.3.3') });
@@ -273,8 +275,103 @@ test('Settings keeps each tab’s loader and active core separate from shared up
   assert.equal(next.requests.length, 0);
 });
 
+function loaderPage(t, shared = liveStorage(), v = '1.3.4') {
+  return page(t, sample, shared, { script: loader, info: loaderInfo(v, 100) });
+}
+
+test('one tab finds a published loader in Settings and only reports installation with local evidence', async t => {
+  const h = await loaderPage(t);
+  h.key('KeyJ');
+  assert.equal(h.requests.length, 0);
+  h.click(h.action('Settings'));
+  const field = h.get('section select');
+  field.focus();
+  await wait(140);
+  assert.equal(h.requests.length, 1);
+  assert.match(h.requests[0].url, /\/loader-version\.txt\?ref=main$/);
+  h.respond(h.requests[0], '1.3.10\n');
+  await tick();
+  const text = () => h.get('section').textContent;
+  assert.match(text(), /Loader 1\.3\.10 available/);
+  assert.doesNotMatch(text(), /installed|Reload this tab/);
+  assert.equal(h.root.activeElement, field);
+  assert.equal(h.shared.data.get(loaderKey).version, '1.3.4');
+  h.click(h.action('Quick actions'));
+  h.click(h.action('Settings'));
+  assert.match(text(), /Loader 1\.3\.10 available/);
+  h.w.GM_info.script.version = '1.3.10';
+  h.w.GM_info.script.lastModified = 200;
+  h.w.dispatchEvent(new h.w.Event('focus'));
+  assert.match(text(), /Loader 1\.3\.4 · Active core/);
+  assert.match(text(), /Loader 1\.3\.10 installed · Reload this tab/);
+  assert.doesNotMatch(text(), /1\.3\.10 available/);
+  assert.equal(h.popups.length, 0);
+  assert.equal(h.requests.length, 1);
+});
+
+test('Settings shares hourly checks, allows a manual refresh, and retains the last result offline', async t => {
+  const shared = liveStorage();
+  const a = await loaderPage(t, shared);
+  const b = await loaderPage(t, shared);
+  const settings = tab => tab.menus.get('Downloader settings and diagnostics')();
+  settings(a);
+  settings(b);
+  await wait(145);
+  assert.equal(a.requests.length + b.requests.length, 1);
+  const first = a.requests[0] || b.requests[0];
+  a.respond(first, '1.3.4');
+  await tick();
+  for (const tab of [a,b]) {
+    assert.match(tab.get('section').textContent, /Published loader 1\.3\.4/);
+    assert.doesNotMatch(tab.get('section').textContent, /available ·|Reload this tab/);
+    settings(tab);
+  }
+  await wait(140);
+  assert.equal(a.requests.length + b.requests.length, 1);
+  a.click(a.action('Check loader now'));
+  assert.ok(a.action('Check loader now').disabled);
+  await wait(140);
+  a.respond(a.requests.at(-1), '1.4.0');
+  await tick();
+  assert.match(b.get('section').textContent, /Loader 1\.4\.0 available/);
+  shared.data.get(publishedKey).lastAttempt -= 3600_000;
+  settings(b);
+  await wait(140);
+  assert.equal(a.requests.length + b.requests.length, 3);
+  b.requests.at(-1).onerror();
+  await tick();
+  assert.match(b.get('section').textContent, /check failed/i);
+  assert.match(b.get('section').textContent, /1\.4\.0/);
+  assert.doesNotMatch(b.get('section').textContent, /installed|Reload this tab/);
+  settings(a);
+  await wait(140);
+  assert.equal(a.requests.length + b.requests.length, 3);
+  assert.equal(shared.data.get('rdJdLoader.sharedCore.source.v1'), source);
+});
+
+test('loader checks respect a new exclusion and ignore stale responses after another tab takes over', async t => {
+  const shared = liveStorage();
+  const h = await loaderPage(t, shared);
+  const open = () => h.menus.get('Downloader settings and diagnostics')();
+  open();
+  shared.data.set(profileKey, blocked);
+  await wait(140);
+  assert.equal(h.requests.length, 0);
+  shared.data.set(profileKey, approved);
+  h.w.dispatchEvent(new h.w.Event('focus'));
+  open();
+  await wait(140);
+  assert.equal(h.requests.length, 1);
+  h.w.GM_setValue(publishedKey, { version:'2.0.0', lastAttempt:Date.now() });
+  h.respond(h.requests[0], '1.3.5');
+  await tick();
+  assert.equal(shared.data.get(publishedKey).version, '2.0.0');
+  assert.match(h.get('section').textContent, /Loader 2\.0\.0 available/);
+});
+
 test('a newer loader updates open Settings without redrawing controls or making a request', async t => {
   const shared = liveStorage();
+  shared.data.set(publishedKey, { version:'1.3.10', lastAttempt:Date.now() });
   const open = v => page(t, sample, shared, { script: loader, info: loaderInfo(v) });
   const old = await open('1.3.9');
   old.menus.get('Downloader settings and diagnostics')();
@@ -289,8 +386,42 @@ test('a newer loader updates open Settings without redrawing controls or making 
   const release = shared.data.get(loaderKey);
   await open('1.3.9');
   await open('1.3.10');
+  await wait(130);
   assert.equal(shared.data.get(loaderKey), release, 'old or identical observations never rewrite storage');
   assert.equal(old.requests.length + current.requests.length + old.popups.length, 0);
+});
+
+test('OAuth menu and wakeups never start GitHub checks, and an abandoned check expires without polling', async t => {
+  const shared = liveStorage();
+  const tab = await loaderPage(t, shared);
+  tab.menus.get('Connect or reconnect Real-Debrid (OAuth)')();
+  assert.equal(tab.root.activeElement, tab.action('Connect'));
+  tab.w.dispatchEvent(new tab.w.Event('focus'));
+  tab.d.dispatchEvent(new tab.w.Event('visibilitychange'));
+  await wait(135);
+  assert.equal(tab.requests.length, 0);
+  assert.equal(shared.data.has(publishedKey), false);
+  // The fixture only sends change events to other tabs.
+  const peer = await loaderPage(t, shared);
+  peer.w.GM_setValue(publishedKey, { owner:'gone', until:Date.now() + 55 });
+  assert.ok(tab.action('Check loader now').disabled);
+  await wait(100);
+  assert.equal(tab.action('Check loader now').disabled, false);
+  assert.match(tab.get('section').textContent, /Loader check failed/);
+  assert.equal(tab.requests.length, 0);
+});
+
+test('an old loader without the lookup API keeps its existing reload notice and needs no new permission', async t => {
+  const shared = liveStorage();
+  const legacy = loader.replace('    fetchLoaderVersion,', '');
+  const h = await page(t, sample, shared, { script:legacy, info:loaderInfo('1.3.3') });
+  h.menus.get('Downloader settings and diagnostics')();
+  assert.match(h.get('section').textContent, /Same-tab checks require loader 1\.3\.4/);
+  assert.equal(h.action('Check loader now'), undefined);
+  await loaderPage(t, shared);
+  assert.match(h.get('section').textContent, /Loader 1\.3\.4 installed · Reload/);
+  assert.doesNotMatch(h.get('section').textContent, /Same-tab checks require/);
+  assert.equal(h.requests.length, 0);
 });
 
 test('a later reinstall supersedes an older release even on downgrade or delayed notifications', async t => {

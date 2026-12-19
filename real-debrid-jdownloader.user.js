@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.7.7
+// @version      7.7.8
 // @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,10 +24,11 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '7.7.7';
+  const CORE_VERSION = '7.7.8';
   const loader = globalThis.RD_JD_LOADER;
   // Tampermonkey runs the loader, which evaluates this core in the same scope.
-  const script = typeof GM_info !== 'undefined' && GM_info?.script;
+  const scriptInfo = () => typeof GM_info !== 'undefined' && GM_info?.script;
+  const script = scriptInfo();
   const loaderVersion = typeof script?.version === 'string' && script.version;
   const RD_API_BASE = 'https://api.real-debrid.com/rest/1.0';
   const RD_OAUTH_BASE = 'https://api.real-debrid.com/oauth/v2';
@@ -62,6 +63,7 @@
 
   const STORAGE = Object.freeze({
     loaderRelease: 'rdJd.loaderRelease.v1',
+    publishedLoader: 'rdJd.publishedLoader.v1',
     hostsState: 'rdSupportedHostsStateV1',
     hosts: 'rdHosts',
     hostsUpdated: 'rdHostsUpdated',
@@ -1950,17 +1952,90 @@
     return compareVersions(a, b) || byDate;
   }
 
+  const canCheckLoader = runningLoader && typeof loader?.fetchLoaderVersion === 'function';
+  const LOADER_CHECK_LEASE = 20_000;
+  function loaderCheckPending(check) {
+    const remaining = check?.until - Date.now();
+    return Boolean(check?.owner && remaining > 0 && remaining <= LOADER_CHECK_LEASE);
+  }
+
+  // The public release is never evidence of an installation. Share one
+  // short reservation across Settings openings, separate from core updates.
+  async function checkPublishedLoader(manual = false) {
+    if (!canCheckLoader || !panel?.dialog.open || panel.view !== 'settings' || !pageAllowed()) return;
+    const access = accessGeneration;
+    const key = STORAGE.publishedLoader;
+    try {
+      const last = GM_getValue(key, null);
+      const age = Date.now() - last?.lastAttempt;
+      if (loaderCheckPending(last) || (!manual && age >= 0 && age < 3_600_000)) return;
+      const version = loaderRelease(last)?.version || '';
+      const claim = { owner: operationId(), until: Date.now() + LOADER_CHECK_LEASE, version };
+      const owns = () => loaderCheckPending(claim) && GM_getValue(key, null)?.owner === claim.owner;
+      GM_setValue(key, claim);
+      refreshLoaderNotice();
+      await delay(100);
+      if (!owns()) return refreshLoaderNotice();
+      if (!pageAllowed(access)) {
+        GM_setValue(key, last || null);
+        return refreshLoaderNotice();
+      }
+      const lastAttempt = Date.now();
+      GM_setValue(key, { ...claim, lastAttempt });
+      const result = loaderRelease({ version: await loader.fetchLoaderVersion() });
+      if (owns()) GM_setValue(key, { version: result?.version || version, lastAttempt, failed: !result });
+      refreshLoaderNotice();
+    } catch {
+      if (panel.dialog.open && panel.view === 'settings') {
+        panel.checkLoader.disabled = false;
+        panel.checkStatus.textContent = 'Loader check unavailable.';
+      }
+    }
+  }
+
   function refreshLoaderNotice() {
     if (!runningLoader || !panel.dialog.open || panel.view !== 'settings') return;
     let notice = '';
+    let installed = runningLoader;
     try {
+      // Keep the startup version in the header even if the manager refreshes its metadata.
+      const current = loaderRelease(scriptInfo());
+      if (current && compareInstallations(current, installed) > 0) installed = current;
       const saved = readLoaderRelease();
-      if (saved && (!saved.lastModified || saved.lastModified >= runningLoader.lastModified) &&
-          compareVersions(saved, runningLoader) > 0) {
-        notice = 'Loader ' + saved.version + ' installed · Reload this tab to use it.';
-      }
+      if (saved && compareInstallations(saved, installed) > 0) installed = saved;
     } catch { /* The version hint is optional when storage is unavailable. */ }
+    if (compareVersions(installed, runningLoader) > 0) {
+      notice = 'Loader ' + installed.version + ' installed · Reload this tab to use it.';
+    }
+    if (!notice && !canCheckLoader) {
+      notice = 'Same-tab checks require loader 1.3.4 or later.';
+    }
     if (panel.loaderNotice.textContent !== notice) panel.loaderNotice.textContent = notice;
+    if (!canCheckLoader) return;
+    let message = '';
+    let pending = false;
+    let available = false;
+    window.clearTimeout(panel.checkExpiry);
+    try {
+      const check = GM_getValue(STORAGE.publishedLoader, null);
+      const published = loaderRelease(check);
+      pending = loaderCheckPending(check);
+      if (pending) {
+        message = 'Checking for a newer loader…';
+        // A tab can close mid-request. Re-enable the button without polling.
+        panel.checkExpiry = window.setTimeout(refreshLoaderNotice, check.until - Date.now() + 5);
+      } else if (check?.failed || check?.owner) {
+        message = 'Loader check failed.' + (published ? ' Last known release ' + published.version + '.' : '');
+      } else if (published) {
+        available = compareVersions(published, installed) > 0 && compareVersions(published, runningLoader) > 0;
+        message = available
+          ? 'Loader ' + published.version + ' available · Check Tampermonkey or reload if already updated.'
+          : 'Published loader ' + published.version;
+      }
+    } catch { message = 'Loader check unavailable.'; }
+    panel.checkLoader.disabled = pending;
+    panel.checkStatus.classList.toggle('warn', available);
+    if (panel.checkStatus.textContent !== message) panel.checkStatus.textContent = message;
   }
 
   function preferences(body) {
@@ -2007,18 +2082,27 @@
     }));
     row('Supported hosts', describeHostCache(), command('Refresh', refreshHosts));
     const status = loader?.getStatus?.();
+    if (canCheckLoader) {
+      panel.checkLoader = command('Check loader now', () => checkPublishedLoader(true));
+      focusKeys.set(panel.checkLoader, 'checkLoader');
+    }
     const updates = row('Loader ' + (loaderVersion || 'unknown') + ' · Active core ' + CORE_VERSION,
       (typeof GM_addValueChangeListener === 'function' ? 'Live host sync on' : 'Live sync unavailable. Update your loader.') +
-      (canShare ? ' · Temporary duplicate checks on' : ' · Duplicate checks in this tab only'));
+      (canShare ? ' · Temporary duplicate checks on' : ' · Duplicate checks in this tab only'), panel.checkLoader);
     const detail = text => updates.append(element('span', 'sub', text));
     panel.loaderNotice = element('span', 'sub warn');
     panel.loaderNotice.setAttribute('role', 'status');
     updates.append(panel.loaderNotice);
+    if (canCheckLoader) {
+      panel.checkStatus = element('span', 'sub');
+      panel.checkStatus.setAttribute('role', 'status');
+      updates.append(panel.checkStatus);
+    }
     refreshLoaderNotice();
     if (status) {
       const pending = status.available && status.available !== CORE_VERSION;
       detail('Available core ' + (status.available || 'unknown') + (pending ? ' · Reload to use it' : ''));
-      detail('Last successful check ' + (status.lastSuccess ? new Date(status.lastSuccess).toLocaleString() : 'pending'));
+      detail('Last successful core check ' + (status.lastSuccess ? new Date(status.lastSuccess).toLocaleString() : 'pending'));
     } else {
       detail('Update your local loader to 1.2.0 or later to see available updates and check times.');
     }
@@ -2454,6 +2538,11 @@
     panel.tabs.get(view).focus();
   }
 
+  function openSettings() {
+    openPanel('settings');
+    void checkPublishedLoader();
+  }
+
   function installPanel() {
     installStyles();
     const host = document.createElement('div');
@@ -2478,7 +2567,7 @@
     const nav = element('nav');
     const tabs = new Map();
     for (const [key, label] of [['quick', 'Quick actions'], ['select', 'Select links'], ['history', 'History'], ['settings', 'Settings']]) {
-      const button = command(label, () => openPanel(key));
+      const button = command(label, key === 'settings' ? openSettings : () => openPanel(key));
       tabs.set(key, button);
       nav.append(button);
     }
@@ -2536,6 +2625,7 @@
     panel = { root, dialog, dock, body, tabs, summary, submit, hint, notice, inline, destination, target, local: true,
       chosen: new Map(), hidden: new Set(), batch: [] };
     dialog.addEventListener('close', () => {
+      window.clearTimeout(panel.checkExpiry);
       body.replaceChildren();
       panel.batch = [];
       panel.chosen.clear();
@@ -2567,10 +2657,13 @@
         if (!saved || compareInstallations(runningLoader, saved) > 0) {
           GM_setValue(STORAGE.loaderRelease, runningLoader);
         }
-        if (typeof GM_addValueChangeListener === 'function') {
-          GM_addValueChangeListener(STORAGE.loaderRelease, refreshLoaderNotice);
-        }
       } catch { /* Keep the controls usable if version sharing fails. */ }
+      if (typeof GM_addValueChangeListener === 'function') {
+        try {
+          GM_addValueChangeListener(STORAGE.loaderRelease, refreshLoaderNotice);
+          if (canCheckLoader) GM_addValueChangeListener(STORAGE.publishedLoader, refreshLoaderNotice);
+        } catch { /* Recheck Settings on focus if notifications are unavailable. */ }
+      }
       window.addEventListener('focus', refreshLoaderNotice);
       document.addEventListener('visibilitychange', () => {
         if (!document.hidden) refreshLoaderNotice();
@@ -2641,7 +2734,7 @@
       if (panel) panel.local = true;
       openPanel('select');
     });
-    GM_registerMenuCommand('Downloader settings and diagnostics', () => openPanel('settings'));
+    GM_registerMenuCommand('Downloader settings and diagnostics', openSettings);
     GM_registerMenuCommand('Connect or reconnect Real-Debrid (OAuth)', connectFromMenu);
     GM_registerMenuCommand('Disconnect Real-Debrid on this browser', async () => {
       if (!window.confirm('Disconnect Real-Debrid and clear this browser’s saved OAuth session?')) return;

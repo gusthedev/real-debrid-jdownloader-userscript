@@ -11,6 +11,10 @@ const render = source => source
 
 if (require.main === module) {
   const root = path.resolve(__dirname, '..');
-  fs.writeFileSync(path.join(root, compat), render(fs.readFileSync(path.join(root, primary), 'utf8')));
+  const source = fs.readFileSync(path.join(root, primary), 'utf8');
+  const version = source.match(/^\/\/ @version\s+(\d+\.\d+\.\d+)$/m)?.[1];
+  if (!version) throw new Error('Expected a stable loader version');
+  fs.writeFileSync(path.join(root, compat), render(source));
+  fs.writeFileSync(path.join(root, 'loader-version.txt'), version + '\n');
 }
 module.exports = render;
