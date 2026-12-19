@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.7.8
+// @version      7.7.9
 // @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '7.7.8';
+  const CORE_VERSION = '7.7.9';
   const loader = globalThis.RD_JD_LOADER;
   // Tampermonkey runs the loader, which evaluates this core in the same scope.
   const scriptInfo = () => typeof GM_info !== 'undefined' && GM_info?.script;
@@ -218,12 +218,7 @@
     return null;
   }
 
-  function requestJDownloader(urls, options = {}) {
-    const {
-      allowEmpty = false,
-      source = 'Tampermonkey',
-      timeout = REQUEST_TIMEOUT
-    } = options;
+  function requestJDownloader(urls, { allowEmpty = false, source = 'Tampermonkey', timeout = REQUEST_TIMEOUT } = {}) {
     // Callers have already validated, deduplicated and reserved these absolute URLs.
     if (!urls.length && !allowEmpty) {
       return Promise.reject(new RequestError('No valid download links were provided to JDownloader.'));
@@ -827,17 +822,15 @@
     const lines = [
       `Real-Debrid OAuth: ${describeOAuthStatus()}`,
       `Supported-host cache: ${describeHostCache()}`,
-      `JDownloader endpoint hostname: ${endpoint.host}`,
-      'JDownloader check: checking…'
+      `JDownloader endpoint hostname: ${endpoint.host}`
     ];
-    lines.push('Core ' + CORE_VERSION + ' · Live host sync ' + (typeof GM_addValueChangeListener === 'function' ? 'enabled' : 'unavailable'));
-
     try {
       const response = await checkEndpoint();
-      lines[3] = `JDownloader check: interface reachable (HTTP ${response.status}; ${response.interfaceResult})`;
+      lines.push(`JDownloader check: interface reachable (HTTP ${response.status}; ${response.interfaceResult})`);
     } catch (error) {
-      lines[3] = `JDownloader check: failed — ${error.message}`;
+      lines.push(`JDownloader check: failed — ${error.message}`);
     }
+    lines.push('Core ' + CORE_VERSION + ' · Live host sync ' + (typeof GM_addValueChangeListener === 'function' ? 'enabled' : 'unavailable'));
     if (pageAllowed(access) && loader?.canSendToJD?.() !== false) window.alert(lines.join('\n'));
   }
 
@@ -952,23 +945,21 @@
 
   // An expiring claim covers the network timeout and a short propagation window.
   // Only fingerprints and transient results are shared, never addresses or file names.
-  function writeRecent(batch, owner, state, previous) {
+  function writeRecent(keys, owner, state, previous) {
     const values = readRecent();
-    for (const group of batch) {
-      if (!group.key) continue;
-      if (state !== 'sending' && values.get(group.key)?.owner !== owner) continue;
-      values.delete(group.key);
-      if (state === 'release' && previous?.has(group.key)) {
-        values.set(group.key, previous.get(group.key));
+    const now = Date.now();
+    for (const key of keys) {
+      if (!key || (state !== 'sending' && values.get(key)?.owner !== owner)) continue;
+      values.delete(key);
+      if (state === 'release' && previous?.has(key)) {
+        values.set(key, previous.get(key));
       } else if (state !== 'failed' && state !== 'release') {
-        values.set(group.key, { key: group.key, owner, state,
-          until: Date.now() + RECENT_MS, busyUntil: Date.now() + BUSY_MS });
+        values.set(key, { key, owner, state, until: now + RECENT_MS, busyUntil: now + BUSY_MS });
       }
     }
-    const entries = Array.from(values.values());
-    const pending = entries.filter(e => e.state === 'sending');
-    const finished = entries.filter(e => e.state !== 'sending').slice(-500);
-    GM_setValue(LEDGER_KEY, [...finished, ...pending]);
+    const pending = [], finished = [];
+    for (const entry of values.values()) (entry.state === 'sending' ? pending : finished).push(entry);
+    GM_setValue(LEDGER_KEY, [...finished.slice(-500), ...pending]);
     syncRecent();
   }
 
@@ -1007,19 +998,18 @@
       (!link.getClientRects || (link.getClientRects().length > 0 && window.getComputedStyle(link).visibility === 'visible'));
   }
 
-  function present(group, includeHidden = true) {
+  function findPair(group, includeHidden = true) {
     for (const pair of group.pairs) {
-      if (currentPair(pair) && (includeHidden || visible(pair.link))) return true;
+      if (currentPair(pair) && (includeHidden || visible(pair.link))) return pair;
     }
-    return false;
   }
 
   function matchSource(single, hidden) {
-    return single ? () => currentPair(single) : group => present(group, hidden.has(group.url));
+    return single ? () => currentPair(single) : group => findPair(group, hidden.has(group.url));
   }
 
   function pageLinks(includeHidden = true) {
-    return [...groups.values()].filter(group => present(group, includeHidden));
+    return [...groups.values()].filter(group => findPair(group, includeHidden));
   }
 
   function readyToSend(group) {
@@ -1210,7 +1200,7 @@
     const access = accessGeneration;
     let cached = manual?.files;
     const current = () => !popup.closed && pageAllowed(access) && identity === currentOAuthGeneration() &&
-      (manual ? manual.files === cached && present(manual) : valid());
+      (manual ? manual.files === cached && findPair(manual) : valid());
     if (files.length > 1 && typeof URL.createObjectURL === 'function') await prepareResultsDocument(popup);
     if (!current()) throw new RequestError('Download cancelled or link changed.');
     const { doc, actions, start, status } = downloadPage(popup, files, failures);
@@ -1239,15 +1229,16 @@
       try {
         // Opening Files is only a preview. Reserve when the user actually sends.
         if (manual) {
-          if (localState(manual) === 'unlocking') return stop();
+          const state = localState(manual);
+          if (state === 'unlocking') return stop();
           const reviewed = recent;
-          if (['requested', 'unknown'].includes(localState(manual)) && !canResume(manual) &&
+          if (['requested', 'unknown'].includes(state) && !canResume(manual) &&
               !window.confirm('This file was already requested or delivery is uncertain. Download again?')) return;
           reservedManual = true;
           manual.rd = 'unlocking';
           updateGroup(manual);
           if (canShare && !await reserve([manual], true, claim, reviewed)) return stop();
-          if (claim.entries) renewal = keepBatchActive(claim);
+          if (claim.keys) renewal = keepBatchActive(claim);
         }
         const pending = actions.filter(a => (!only || a === only) && !sent.has(a.file.url));
         for (const [index, { file, state }] of pending.entries()) {
@@ -1331,35 +1322,35 @@
 
   async function reserve(batch, local, claim, reviewed) {
     await Promise.all(batch.map(g => g.ready));
-    const entries = batch.map(group => ({ key: claimKey(group, local) })).filter(entry => entry.key);
-    if (!entries.length) return true;
+    const keys = batch.map(group => claimKey(group, local)).filter(Boolean);
+    if (!keys.length) return true;
     const previous = readRecent();
     // Only repeat the specific results the user reviewed, never a newer or active claim.
-    if (entries.some(({ key }) => previous.has(key) && !sameResult(previous.get(key), reviewed?.get(key)))) {
+    if (keys.some(key => previous.has(key) && !sameResult(previous.get(key), reviewed?.get(key)))) {
       syncRecent();
       return false;
     }
-    Object.assign(claim, { entries, previous, owner: operationId() });
-    writeRecent(entries, claim.owner, 'sending');
+    Object.assign(claim, { keys, previous, owner: operationId() });
+    writeRecent(keys, claim.owner, 'sending');
     await delay(100);
     return ownsClaim(claim);
   }
 
   function ownsClaim(claim) {
-    if (!claim.entries) return true;
+    if (!claim.keys) return true;
     const current = readRecent();
-    return claim.entries.every(({ key }) => {
+    return claim.keys.every(key => {
       const entry = current.get(key);
       return entry?.owner === claim.owner && entry.state === 'sending';
     });
   }
 
   function finishClaim(claim, result, groups = null) {
-    if (!claim.entries) return;
-    const entries = groups ? groups.map(g => ({ key: g.localKey })) : claim.entries;
-    if (!entries.length) return;
+    if (!claim.keys) return;
+    const keys = groups ? groups.map(g => g.localKey) : claim.keys;
+    if (!keys.length) return;
     try {
-      writeRecent(entries, claim.owner, result, claim.previous);
+      writeRecent(keys, claim.owner, result, claim.previous);
     } catch {
       notify('Could not share the latest status with other tabs.', undefined, true);
     }
@@ -1373,7 +1364,7 @@
         const values = readRecent();
         const now = Date.now();
         let changed = false;
-        for (const { key } of claim.entries) {
+        for (const key of claim.keys) {
           const entry = values.get(key);
           if (entry?.owner !== claim.owner || entry.state !== 'sending') continue;
           entry.busyUntil = now + BUSY_MS;
@@ -1450,7 +1441,7 @@
       if (canShare && !await reserve(batch, true, claim, reviewed)) {
         throw new RequestError('Already requested in a different tab.');
       }
-      if (claim.entries) renewal = keepBatchActive(claim);
+      if (claim.keys) renewal = keepBatchActive(claim);
       assertCurrentOAuthOperation(startedAs);
       for (const [i, group] of batch.entries()) {
         const check = () => {
@@ -1485,7 +1476,7 @@
       };
       if (!pageAllowed(access) || popup.closed || !valid()) throw new RequestError('Download cancelled or link changed.');
       if (single && files.size === 1) {
-        popup.location.href = [...files.keys()][0];
+        popup.location.href = files.keys().next().value;
         first.files = null;
         requested.add(first);
       } else {
@@ -1891,11 +1882,11 @@
     node.timer = window.setTimeout(() => { node.hidden = true; }, error ? 9000 : 4500);
   }
 
-  function describeLink(group) {
-    const anchor = [...group.pairs].find(currentPair)?.link;
+  function describeLink(group, parsed) {
+    const anchor = findPair(group)?.link;
     let name = anchor?.textContent?.trim().replace(/\s+/g, ' ');
     if (!name || /^https?:/i.test(name)) {
-      const url = new URL(group.url);
+      const url = parsed || new URL(group.url);
       name = url.pathname.split('/').filter(Boolean).pop() || url.hostname;
       try { name = decodeURIComponent(name); } catch { /* Display original path component. */ }
     }
@@ -2193,11 +2184,12 @@
       const { group, action, result, time, busy } = entry;
       const row = element('div', 'row');
       const label = action === 'JD' ? 'JDownloader' : 'Real-Debrid';
-      const name = describeLink(group);
+      const url = new URL(group.url);
+      const name = describeLink(group, url);
       const when = time ? new Date(time).toLocaleTimeString() + ' · ' : '';
-      row.append(metadata(name, when + new URL(group.url).hostname + ' · ' + label + ' · ' +
+      row.append(metadata(name, when + url.hostname + ' · ' + label + ' · ' +
         (result === 'unknown' ? 'delivery unknown' : result)));
-      if (!busy && present(group)) {
+      if (!busy && findPair(group)) {
         if (action === 'JD' && result === 'failed' && readyToSend(group)) {
           row.append(command('Retry', () => sendGroups([group], { retry: true, hidden: new Set([group.url]) })));
         }
@@ -2211,7 +2203,7 @@
   }
 
   function runFromPanel(group, action) {
-    const pair = [...group.pairs].find(currentPair);
+    const pair = findPair(group);
     if (!pair) return notify('This link changed. Review the page links again.');
     if (action === 'JD') void sendGroups([group], { single: pair });
     else void downloadLocally([group], { single: pair });
@@ -2219,8 +2211,8 @@
 
   // A URL ending in ".rar.html" and an ordinary ".rar" can describe the same part.
   // Only the display/grouping key is decoded. Keep the submitted URL byte-for-byte.
-  function archivePart(group, pathname) {
-    const path = pathname.replace(/\/+$/, '');
+  function archivePart(group, url) {
+    const path = url.pathname.replace(/\/+$/, '');
     const start = path.lastIndexOf('/') + 1;
     let tail = path.slice(start);
     try { tail = decodeURIComponent(tail); } catch { /* Use the encoded name. */ }
@@ -2235,7 +2227,7 @@
       const suffix = part ? 'part.' + part[3] : volume[2] + '.volume';
       return { stem, key: (stem + '.' + suffix).toLowerCase(), number, parent: path.slice(0, start) };
     };
-    return parse(tail) || parse(describeLink(group));
+    return parse(tail) || parse(describeLink(group, url));
   }
 
   const PATH_WARNING = 'Parts use different folders, file IDs or server names. Check that they belong to the same archive.';
@@ -2248,22 +2240,23 @@
     const hosts = new Map();
     const mirrors = new Map();
     for (const group of links) {
-      const { hostname, host: authority, pathname } = new URL(group.url);
+      const url = new URL(group.url);
+      const { hostname, host: authority } = url;
       const host = supportedHost(hostname) || hostname;
       if (!hosts.has(host)) hosts.set(host, new Map());
       const bundles = hosts.get(host);
-      const part = archivePart(group, pathname);
+      const part = archivePart(group, url);
       const key = part?.key || '';
       if (!bundles.has(key)) bundles.set(key, { host, name: part?.stem, key, authority, parent: part?.parent, items: [] });
       const bundle = bundles.get(key);
-      bundle.items.push({ group, part: part?.number });
+      bundle.items.push({ group, hostname, part: part?.number });
       if (part) {
         // Hosts may use a different ID per file. Keep the bundle intact but require explicit selection.
         if (authority !== bundle.authority || part.parent !== bundle.parent) bundle.mixedParents = true;
-        if (!mirrors.has(key)) mirrors.set(key, { highest: 0, bundles: new Set() });
+        if (!mirrors.has(key)) mirrors.set(key, { highest: 0, copies: 0 });
         const mirror = mirrors.get(key);
         mirror.highest = Math.max(mirror.highest, part.number);
-        mirror.bundles.add(bundle);
+        if (bundle.items.length === 1) mirror.copies++;
       }
     }
     const bundles = Array.from(hosts.values()).flatMap(byName => [...byName.values()]);
@@ -2271,9 +2264,9 @@
       const { items, key } = bundle;
       if (key) {
         items.sort((a, b) => a.part - b.part);
-        const { highest, bundles: copies } = mirrors.get(key);
+        const { highest, copies } = mirrors.get(key);
         const numbers = new Set(items.map(item => item.part));
-        bundle.mirrored = copies.size > 1;
+        bundle.mirrored = copies > 1;
         const missing = [];
         for (let i = 1; i <= highest && missing.length < 5; i++) {
           if (!numbers.has(i)) missing.push(i);
@@ -2297,7 +2290,7 @@
         ' from ' + host + ' locally again?\n\nThis includes previously requested parts and may create duplicate files.')) return;
     const current = organizeLinks(pageLinks()).find(b => b.host === host && b.key === bundle.key);
     if (!current || current.warning || current.links.length !== links.length ||
-        current.links.some((g, i) => g !== links[i] || !present(g, false))) {
+        current.links.some((g, i) => g !== links[i] || !findPair(g, false))) {
       refreshPanel();
       return notify('Archive links changed. Review the parts and try again.');
     }
@@ -2374,7 +2367,7 @@
       const safe = !bundle.mirrored && !bundle.warning && !bundle.mixedParents;
       for (const group of bundle.links) {
         const { url } = group;
-        const shown = present(group, false);
+        const shown = findPair(group, false);
         if (shown) visibleLinks.add(group);
         // A page can add another part while the panel is open. Preserve explicit picks.
         if (!safe && panel.chosen.get(url) === 'auto') panel.chosen.delete(url);
@@ -2414,11 +2407,11 @@
     }
     renderBundles(body, bundles, selected, visibleLinks);
     if (!bundles.length) body.append(element('p', 'blank', 'No supported links on this page.'));
-    for (const { group, part } of bundles.flatMap(b => b.items)) {
+    for (const { group, hostname, part } of bundles.flatMap(b => b.items)) {
       const row = element('div', 'row');
       const title = describeLink(group);
       const hidden = !visibleLinks.has(group);
-      const detail = [new URL(group.url).hostname];
+      const detail = [hostname];
       if (part) detail.push('Part ' + part);
       if (group.pairs.size > 1) detail.push(group.pairs.size + ' copies');
       if (hidden) detail.push('Hidden on page');

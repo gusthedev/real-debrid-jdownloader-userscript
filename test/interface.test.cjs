@@ -47,18 +47,22 @@ async function page(t, markup = sample, shared = storage(), { crypto = webcrypto
   w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
   // jsdom only dispatches synthetic events. Simulate trusted input at the listener boundary.
-  const listen = w.EventTarget.prototype.addEventListener;
-  const clicks = new WeakMap();
-  w.EventTarget.prototype.addEventListener = function (kind, listener, options) {
-    if (kind === 'click' || kind === 'keydown') clicks.set(this, listener);
-    return listen.call(this, kind, listener, options);
-  };
+  const handlers = new WeakMap();
+  function captureInput(win) {
+    const prototype = win.EventTarget.prototype;
+    const listen = prototype.addEventListener;
+    prototype.addEventListener = function (kind, listener, options) {
+      if (kind === 'click' || (kind === 'keydown' && this === w)) handlers.set(this, listener);
+      return listen.call(this, kind, listener, options);
+    };
+  }
+  captureInput(w);
   const click = button => {
     assert.ok(button && !button.disabled, 'expected an enabled button');
-    assert.ok(clicks.has(button), 'expected an interactive control');
-    clicks.get(button)({isTrusted:true, currentTarget:button, stopPropagation(){}, preventDefault(){}});
+    assert.ok(handlers.has(button), 'expected an interactive control');
+    handlers.get(button)({isTrusted:true, currentTarget:button, stopPropagation(){}, preventDefault(){}});
   };
-  const key = (code, target = d.body) => clicks.get(w)({
+  const key = (code, target = d.body) => handlers.get(w)({
     isTrusted:true, target, code, altKey:true, shiftKey:true, preventDefault(){}
   });
   Object.defineProperty(w, 'crypto', { value:crypto });
@@ -78,11 +82,7 @@ async function page(t, markup = sample, shared = storage(), { crypto = webcrypto
     alert(text) { errors.push(text); },
     open() {
       const popup = new JSDOM('').window;
-      const listen = popup.EventTarget.prototype.addEventListener;
-      popup.EventTarget.prototype.addEventListener = function (kind, listener, options) {
-        if (kind === 'click') clicks.set(this, listener);
-        return listen.call(this, kind, listener, options);
-      };
+      captureInput(popup);
       popups.push(popup);
       return popup;
     }
@@ -275,8 +275,8 @@ test('Settings keeps each tab’s loader and active core separate from shared up
   assert.equal(next.requests.length, 0);
 });
 
-function loaderPage(t, shared = liveStorage(), v = '1.3.4') {
-  return page(t, sample, shared, { script: loader, info: loaderInfo(v, 100) });
+function loaderPage(t, shared = liveStorage()) {
+  return page(t, sample, shared, { script: loader, info: loaderInfo('1.3.4', 100) });
 }
 
 test('one tab finds a published loader in Settings and only reports installation with local evidence', async t => {
@@ -896,7 +896,7 @@ test('closing local results stops remaining requests and releases unrequested pa
   }
   const popup = h.popups[0];
   assert.equal(popup.document.querySelectorAll('iframe').length, 1);
-  Object.defineProperty(popup, 'closed', { value: true });
+  popup.closed = true;
   await wait(700);
   assert.equal(popup.document.querySelectorAll('iframe').length, 1);
   const other = await page(t, links, shared);
@@ -1070,7 +1070,7 @@ test('an interrupted Download Again can resume without repeating the first file 
   const h = await page(t, archive('files.example', [1,2], ''), shared);
   await wait(30);
   await unlockPair(h, 'Download Again');
-  Object.defineProperty(h.popups[0], 'closed', {value:true});
+  h.popups[0].closed = true;
   await wait(720);
   assert.deepEqual(shared.data.get(ledgerKey).find(entry => entry.key === second.key), second);
   h.click(h.action('Resume 1'));
@@ -1086,7 +1086,7 @@ test('Resume protects a newer request from a different tab even if the panel is 
   const shared = localStorageFixture();
   const h = await page(t, archive('files.example', [1,2], ''), shared);
   await unlockPair(h);
-  Object.defineProperty(h.popups[0], 'closed', {value:true});
+  h.popups[0].closed = true;
   await wait(720);
   const newer = protect(shared, 'https://files.example/file/id/Studio.Session.part2.rar', {owner:'newer'});
   h.click(h.action('Resume 1'));
@@ -1108,7 +1108,7 @@ test('resuming a multi-file source skips sent URLs even if another source return
   await tick();
   const first = h.popups[0];
   assert.equal(first.document.querySelector('iframe').src, files[0].download);
-  Object.defineProperty(first, 'closed', {value:true});
+  first.closed = true;
   await wait(720);
   assert.equal(h.shared.data.get(ledgerKey).length, 1);
   h.click(h.action('Resume 1'));
@@ -1364,7 +1364,7 @@ test('Download Again preserves previous protection on blocked popups, interrupte
   h.w.open = open;
   h.click(h.action('Download Again'));
   await wait(165);
-  Object.defineProperty(h.popups[0], 'closed', {value:true});
+  h.popups[0].closed = true;
   h.respond(h.requests[0], JSON.stringify({download:'https://direct.example/first'}));
   await tick();
   assert.deepEqual(shared.data.get(ledgerKey), [original]);
@@ -1412,7 +1412,7 @@ test('a long local batch renews only its own active reservations and clears the 
   b.click(b.action('Clear History'));
   assert.equal(shared.data.get(ledgerKey).length, 1);
   assert.equal(shared.data.get(ledgerKey)[0].state, 'sending');
-  Object.defineProperty(a.popups[0], 'closed', {value:true});
+  a.popups[0].closed = true;
   a.respond(a.requests[0], JSON.stringify({download:'https://direct.example/1'}));
   await tick();
   assert.equal(renew, null);
