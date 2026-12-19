@@ -38,11 +38,8 @@ function createElementWrapper(tagName = 'div') {
       this.isConnected = connected;
       this.children.forEach(child => child.setConnected(connected));
     },
-    contains(candidate) {
-      return candidate === this || this.children.some(child => child.contains(candidate));
-    },
-    hasAttribute(name) {
-      return this.attributes.has(name);
+    getAttribute(name) {
+      return this.attributes.get(name) ?? null;
     },
     setAttribute(name, value) {
       this.attributes.set(name, String(value));
@@ -54,7 +51,7 @@ function createElementWrapper(tagName = 'div') {
     },
     matches(selector) {
       if (selector === 'a') return this.tagName === 'A';
-      if (selector.startsWith('a[href]')) return this.tagName === 'A' && this.hasAttribute('href');
+      if (selector.startsWith('a[href]')) return this.tagName === 'A' && this.attributes.has('href');
       if (selector === '[data-rd-jd-controls]') return this.dataset.rdJdControls !== undefined;
       return false;
     },
@@ -72,7 +69,6 @@ function createElementWrapper(tagName = 'div') {
     append(...children) {
       for (const child of children) {
         child.remove();
-        child.removed = false;
         child.parentNode = this;
         child.previousSibling = this.children.at(-1) || null;
         if (child.previousSibling) child.previousSibling.nextSibling = child;
@@ -87,7 +83,6 @@ function createElementWrapper(tagName = 'div') {
     focus() {},
     after(node) {
       node.remove();
-      node.removed = false;
       node.parentNode = this.parentNode;
       if (this.parentNode) {
         const siblings = this.parentNode.children;
@@ -100,7 +95,6 @@ function createElementWrapper(tagName = 'div') {
       node.setConnected(this.isConnected);
     },
     remove() {
-      this.removed = true;
       if (this.parentNode) {
         const siblings = this.parentNode.children;
         siblings.splice(siblings.indexOf(this), 1);
@@ -182,7 +176,6 @@ function createHarness(options = {}) {
   const observations = [];
   const logs = [];
   const storageWrites = [];
-  let mutationCallback = null;
 
   class FakeElement {
     constructor(tagName) {
@@ -253,11 +246,11 @@ function createHarness(options = {}) {
     HTMLAnchorElement: FakeAnchor,
     MutationObserver: class {
       constructor(callback) {
-        mutationCallback = callback;
+        this.callback = callback;
       }
 
-      observe(target, options) {
-        observations.push({ target, options });
+      observe(target) {
+        observations.push({ target, callback: this.callback });
       }
     },
     console: Object.fromEntries(['error', 'info', 'warn'].map(level => [level, (...args) => logs.push(args.map(String))])),
@@ -317,8 +310,7 @@ function createHarness(options = {}) {
     storage,
     storageWrites,
     storageView,
-    events,
-    getMutationCallback: () => mutationCallback
+    events
   };
 }
 
@@ -419,7 +411,7 @@ test('consecutive manual supported-host refreshes reconcile controls using only 
       await Promise.all([first, second]);
       const addedControls = assertControls(added);
       assert.equal(removed.nextSibling, null);
-      assert.equal(removedControls.removed, true);
+      assert.equal(removedControls.isConnected, false);
       assert.equal(obsolete.nextSibling, null);
       assert.equal(retained.nextSibling, retainedControls);
       assert.deepEqual(Array.from(storedHosts(h)), ['new.example', 'keep.example']);
@@ -437,14 +429,14 @@ test('consecutive manual supported-host refreshes reconcile controls using only 
 
       const newDynamic = createAnchorWrapper('https://new.example/dynamic');
       const oldDynamic = createAnchorWrapper('https://files.example/dynamic');
-      h.getMutationCallback()([{ type: 'childList', removedNodes: [], addedNodes: [newDynamic, oldDynamic] }]);
+      h.observations[0].callback([{ type: 'childList', removedNodes: [], addedNodes: [newDynamic, oldDynamic] }]);
       assert.equal(timers.length, 1);
       assert.equal(timers[0].milliseconds, 150);
       timers.shift().callback();
       assertControls(newDynamic);
       assert.equal(oldDynamic.nextSibling, null);
       oldDynamic.setAttribute('href', 'https://new.example/changed');
-      h.getMutationCallback()([{ type: 'attributes', attributeName: 'href', target: oldDynamic }]);
+      h.observations[0].callback([{ type: 'attributes', attributeName: 'href', target: oldDynamic }]);
       assertControls(oldDynamic);
       assert.equal(h.observations.length, 1);
       assert.equal(timers.length, 0, 'host discovery must not install a polling timer');
@@ -597,7 +589,7 @@ test('manual supported-host refresh reports failures while retaining cached host
       assert.equal(newlySupported.nextSibling, null);
 
       const dynamic = createAnchorWrapper('https://files.example/dynamic');
-      harness.getMutationCallback()([{ type: 'childList', removedNodes: [], addedNodes: [dynamic] }]);
+      harness.observations[0].callback([{ type: 'childList', removedNodes: [], addedNodes: [dynamic] }]);
       await settle();
       assertControls(dynamic);
 
@@ -631,7 +623,7 @@ test('automatic supported-host discovery falls back to a stale cache during an o
   assert.equal(storedHostsUpdated(harness), cachedAt);
   assert.deepEqual(harness.alerts, []);
   const dynamic = createAnchorWrapper('https://files.example/dynamic');
-  harness.getMutationCallback()([{ type: 'childList', removedNodes: [], addedNodes: [dynamic] }]);
+  harness.observations[0].callback([{ type: 'childList', removedNodes: [], addedNodes: [dynamic] }]);
   await settle();
   assertControls(dynamic);
   assert.equal(harness.observations.length, 1);
@@ -672,27 +664,30 @@ test('manual supported-host refresh recovers existing and dynamic links after in
 
   const dynamic = createAnchorWrapper('https://files.example/dynamic');
   const changed = createAnchorWrapper('https://unsupported.example/link');
-  harness.getMutationCallback()([{ type: 'childList', removedNodes: [], addedNodes: [dynamic, changed] }]);
+  harness.observations[0].callback([{ type: 'childList', removedNodes: [], addedNodes: [dynamic, changed] }]);
   await settle();
   assertControls(dynamic);
   assert.equal(changed.nextSibling, null);
   changed.setAttribute('href', 'https://files.example/changed');
-  harness.getMutationCallback()([{ type: 'attributes', attributeName: 'href', target: changed }]);
+  harness.observations[0].callback([{ type: 'attributes', attributeName: 'href', target: changed }]);
   assertControls(changed);
 
-  const observerCallback = harness.getMutationCallback();
+  const observerCallback = harness.observations[0].callback;
   const originalControls = assertControls(existing);
   await refresh();
   assert.equal(attempts, 4);
   assert.equal(harness.observations.length, 1);
-  assert.equal(harness.getMutationCallback(), observerCallback);
+  assert.equal(harness.observations[0].callback, observerCallback);
   assert.equal(existing.nextSibling, originalControls);
   for (const [key, value] of Object.entries(savedSession)) assert.equal(harness.storage.get(key), value, key);
 });
 
+function click(button) {
+  button.listeners.get('click')({ isTrusted: true, currentTarget: button, preventDefault() {}, stopPropagation() {} });
+}
+
 async function clickRealDebrid(link) {
-  const button = assertControls(link).children[0];
-  button.listeners.get('click')({ currentTarget: button, preventDefault() {}, stopPropagation() {} });
+  click(assertControls(link).children[0]);
   await settle();
 }
 
@@ -1169,7 +1164,7 @@ test('JDownloader HTTP failures are reported instead of showing success', async 
   await settle();
   const link = createAnchorWrapper('https://files.example/a');
   harness.document.links = [link];
-  harness.getMutationCallback()([{ type: 'attributes', target: link }]);
+  harness.observations[0].callback([{ type: 'attributes', target: link }]);
 
   harness.menuCommands.get('Send all supported page links to JDownloader')();
   await settle();
@@ -1192,7 +1187,7 @@ test('JDownloader interface-level failure is rejected even with HTTP 200', async
   await settle();
   const link = createAnchorWrapper('https://files.example/a');
   harness.document.links = [link];
-  harness.getMutationCallback()([{ type: 'attributes', target: link }]);
+  harness.observations[0].callback([{ type: 'attributes', target: link }]);
 
   harness.menuCommands.get('Send all supported page links to JDownloader')();
   await settle();
@@ -1215,7 +1210,7 @@ test('cross-origin authentication redirects are not treated as JDownloader succe
   await settle();
   const link = createAnchorWrapper('https://files.example/a');
   harness.document.links = [link];
-  harness.getMutationCallback()([{ type: 'attributes', target: link }]);
+  harness.observations[0].callback([{ type: 'attributes', target: link }]);
 
   harness.menuCommands.get('Send all supported page links to JDownloader')();
   await settle();
@@ -1260,7 +1255,7 @@ test('mutation batching prunes a pending child when its parent is also pending',
   const parent = new harness.FakeElement();
   parent.append(child);
 
-  harness.getMutationCallback()([{ type: 'childList', removedNodes: [], addedNodes: [child, parent] }]);
+  harness.observations[0].callback([{ type: 'childList', removedNodes: [], addedNodes: [child, parent] }]);
   await new Promise(resolve => setTimeout(resolve, 180));
 
   assert.equal(parent.scanCount, 1);
@@ -1275,6 +1270,7 @@ test('initial scan processes wrapped anchors while preserving anchor and support
   const rejected = [
     ordinaryElement,
     createAnchorWrapper(),
+    createAnchorWrapper('  '),
     createAnchorWrapper('https://unsupported.example/a'),
     createAnchorWrapper('https://notfiles.example/a'),
     createAnchorWrapper('https://files.example.evil.example/a'),
@@ -1288,12 +1284,11 @@ test('initial scan processes wrapped anchors while preserving anchor and support
   const sameRealmAnchor = new harness.FakeAnchor();
   sameRealmAnchor.setAttribute('href', 'https://files.example/same-realm');
   harness.document.links.push(sameRealmAnchor);
-  harness.getMutationCallback()([{type:'attributes', target:sameRealmAnchor}]);
+  harness.observations[0].callback([{type:'attributes', target:sameRealmAnchor}]);
   await settle();
 
   [supported, subdomain, sameRealmAnchor].forEach(assertControls);
   rejected.forEach(node => assert.equal(node.nextSibling, null));
-  assert.equal(typeof harness.getMutationCallback(), 'function');
   assert.equal(harness.requests.length, 0);
 });
 
@@ -1314,7 +1309,7 @@ test('mutation-added wrapped roots process anchors and skip non-elements and inj
   assert.equal(root instanceof harness.FakeElement, false);
   assert.equal(direct instanceof harness.FakeAnchor, false);
 
-  harness.getMutationCallback()([{
+  harness.observations[0].callback([{
     type: 'childList',
     removedNodes: [],
     addedNodes: [direct, nested, root, injected, disconnected, ...nonElements, null, {}, { nodeType: 1 }]
@@ -1330,7 +1325,7 @@ test('mutation-added wrapped roots process anchors and skip non-elements and inj
   assert.equal(disconnected.nextSibling, null);
   nonElements.forEach(node => assert.equal(node.scanCount, 0));
 
-  harness.getMutationCallback()([{ type: 'childList', removedNodes: [], addedNodes: [direct, directControls] }]);
+  harness.observations[0].callback([{ type: 'childList', removedNodes: [], addedNodes: [direct, directControls] }]);
   await new Promise(resolve => setTimeout(resolve, 180));
   assert.equal(direct.nextSibling, directControls, 'rescanning must not duplicate controls');
   assert.equal(directControls.scanCount, 0);
@@ -1342,7 +1337,7 @@ test('href mutations on wrapped anchors add, retain, replace, and remove control
   await settle();
   assert.equal(link instanceof harness.FakeAnchor, false);
   assert.equal(link.nextSibling, null);
-  const mutateHref = () => harness.getMutationCallback()([{
+  const mutateHref = () => harness.observations[0].callback([{
     type: 'attributes', attributeName: 'href', target: link
   }]);
 
@@ -1356,16 +1351,16 @@ test('href mutations on wrapped anchors add, retain, replace, and remove control
   mutateHref();
   const replacementControls = assertControls(link);
   assert.notEqual(replacementControls, originalControls);
-  assert.equal(originalControls.removed, true);
+  assert.equal(originalControls.isConnected, false);
 
   link.setAttribute('href', 'https://unsupported.example/b');
   mutateHref();
   assert.equal(link.nextSibling, null);
-  assert.equal(replacementControls.removed, true);
+  assert.equal(replacementControls.isConnected, false);
 
   const ordinaryElement = createElementWrapper();
   ordinaryElement.setAttribute('href', 'https://files.example/not-an-anchor');
-  harness.getMutationCallback()([{
+  harness.observations[0].callback([{
     type: 'attributes', attributeName: 'href', target: ordinaryElement
   }]);
   assert.equal(ordinaryElement.nextSibling, null);
@@ -1381,7 +1376,7 @@ test('a burst of sibling roots is deduplicated once before scanning', async () =
     root.contains = candidate => { comparisons++; return candidate === root; };
     return root;
   });
-  harness.getMutationCallback()([{ type: 'childList', removedNodes: [], addedNodes: roots }]);
+  harness.observations[0].callback([{ type: 'childList', removedNodes: [], addedNodes: roots }]);
   await new Promise(resolve => setTimeout(resolve, 180));
   assert(roots.every(root => root.scanCount === 1));
   assert.equal(comparisons, 0, 'no pairwise sibling comparisons');
@@ -1403,7 +1398,7 @@ async function createMutationHarness() {
   return {
     ...harness, link, parent, timers,
     childList(addedNodes = [], removedNodes = []) {
-      harness.getMutationCallback()([{ type: 'childList', addedNodes, removedNodes }]);
+      harness.observations[0].callback([{ type: 'childList', addedNodes, removedNodes }]);
     },
     flush() {
       const timer = timers.shift();
@@ -1435,7 +1430,7 @@ test('moving an anchor reuses its active controls and preserves request completi
   const h = await createMutationHarness();
   const controls = assertControls(h.link);
   const button = controls.children[1];
-  button.listeners.get('click')({ currentTarget: button, preventDefault() {}, stopPropagation() {} });
+  click(button);
   assert.equal(button.disabled, true);
   assert.equal(button.textContent, 'Sending…');
   assert.equal(h.requests.length, 1);
@@ -1475,7 +1470,7 @@ test('reinserting an anchor before cleanup preserves its controls across observe
       h.flush();
       assert.equal(h.link.nextSibling, controls);
       assert.deepEqual(h.parent.children, [h.link, controls]);
-      assert.equal(controls.removed, false);
+      assert.equal(controls.isConnected, true);
     });
   }
 });
@@ -1515,7 +1510,7 @@ test('moving a whole subtree preserves adjacent controls without duplicates', as
   h.childList([h.parent], [h.parent]);
   h.flush();
   assert.equal(h.link.nextSibling, controls);
-  assert.equal(controls.removed, false);
+  assert.equal(controls.isConnected, true);
   assert.deepEqual(h.parent.children, [h.link, controls]);
 });
 
@@ -1538,8 +1533,8 @@ test('subtree removal snapshots tracked anchors even without href or later ances
   h.link.remove();
   nestedRoot.remove();
   h.flush();
-  assert.equal(controls.removed, true);
-  assert.equal(nestedControls.removed, true);
+  assert.equal(controls.isConnected, false);
+  assert.equal(nestedControls.isConnected, false);
   assert.equal(h.link.nextSibling, null);
   assert.equal(nested.nextSibling, null);
   assert.equal(h.document.scanCount, scans);
@@ -1559,14 +1554,14 @@ test('pending removal uses current URL and controls after href changes', async (
   h.childList([], [h.link]);
   h.parent.append(h.link);
   h.link.setAttribute('href', 'https://files.example/changed');
-  h.getMutationCallback()([{ type: 'attributes', attributeName: 'href', target: h.link }]);
+  h.observations[0].callback([{ type: 'attributes', attributeName: 'href', target: h.link }]);
   const replacement = assertControls(h.link);
   assert.notEqual(replacement, original);
-  assert.equal(original.removed, true);
+  assert.equal(original.isConnected, false);
   h.childList([h.link]);
   h.flush();
   assert.equal(h.link.nextSibling, replacement, 'old cleanup must not remove current controls');
-  replacement.children[1].listeners.get('click')({ currentTarget: replacement.children[1], preventDefault() {}, stopPropagation() {} });
+  click(replacement.children[1]);
   assert.equal(new URLSearchParams(h.requests[0].data).get('urls'), h.link.href);
 
   h.link.remove();
@@ -1575,19 +1570,19 @@ test('pending removal uses current URL and controls after href changes', async (
   h.parent.append(h.link);
   h.childList([h.link]);
   h.flush();
-  assert.equal(replacement.removed, true);
+  assert.equal(replacement.isConnected, false);
   assert.equal(h.link.nextSibling, null);
 });
 
 test('href removal cleans controls and detached href changes cannot inject new controls', async () => {
   const h = await createMutationHarness();
   const original = assertControls(h.link);
-  const mutateHref = () => h.getMutationCallback()([{
+  const mutateHref = () => h.observations[0].callback([{
     type: 'attributes', attributeName: 'href', target: h.link
   }]);
   h.link.removeAttribute('href');
   mutateHref();
-  assert.equal(original.removed, true);
+  assert.equal(original.isConnected, false);
   assert.equal(h.link.nextSibling, null);
 
   h.link.remove();
@@ -1625,10 +1620,10 @@ test('cross-tab refresh reconciles idle controls and dynamic links without anoth
   await refresh;
   await settle();
   assert.equal(removed.nextSibling, null);
-  assert.equal(original.removed, true);
+  assert.equal(original.isConnected, false);
   assertControls(added);
   const dynamic = createAnchorWrapper('https://new.example/dynamic');
-  second.getMutationCallback()([{ type: 'childList', removedNodes: [], addedNodes: [dynamic] }]);
+  second.observations[0].callback([{ type: 'childList', removedNodes: [], addedNodes: [dynamic] }]);
   await settle();
   assertControls(dynamic);
   assert.equal(second.requests.length, 0);

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader
 // @namespace    https://tampermonkey.net/
-// @version      1.3.1
+// @version      1.3.2
 // @updateURL    https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js
 // @description  Loads the shared Real-Debrid/JDownloader script with private local configuration.
@@ -120,16 +120,13 @@
 
   // Bind JD to the profile approved at actual startup. An existing operation
   // must never silently move to a newly configured destination.
-  let profile = initial;
-  globalThis.RD_JD_CONFIG = initial;
+  let profile;
   let accessChanged;
+  let refreshSettings;
+
   function reconcileProfile() {
-    const current = allowedProfile();
-    if (executionAttempted) accessChanged?.(Boolean(current));
-    else if (current) {
-      const source = readCachedSource();
-      if (source) executeSharedCore(source);
-    }
+    if (profile) accessChanged?.(Boolean(allowedProfile()));
+    else if (allowedProfile()) executeSharedCore(readCachedCore());
   }
 
   function coreMenu(label, callback, ...options) {
@@ -167,142 +164,95 @@
     etag: 'rdJdLoader.sharedCore.etag.v1',
     lastAttempt: 'rdJdLoader.sharedCore.lastAttempt.v1',
     lease: 'rdJdLoader.sharedCore.lease.v1',
-    status: 'rdJdLoader.sharedCore.status.v1',
-    started: 'rdJdLoader.sharedCore.started.v1',
-    backup: 'rdJdLoader.sharedCore.backup.v1'
+    status: 'rdJdLoader.sharedCore.status.v1'
   });
-
-  let executionAttempted = false;
-  let refreshSettings;
 
   function getStatus() {
     return GM_getValue(STORAGE.status, null) || {};
   }
 
-  function saveStatus(status) {
-    GM_setValue(STORAGE.status, status);
-    refreshSettings?.();
+  // Retire pre-1.3.2 data in place without touching the offline source or profile.
+  for (const key of ['rdJdLoader.sharedCore.backup.v1', 'rdJdLoader.sharedCore.started.v1']) {
+    if (GM_getValue(key) !== undefined) GM_deleteValue(key);
   }
+  const { failedVersion, ...status } = getStatus();
+  if (failedVersion !== undefined) GM_setValue(STORAGE.status, status);
 
   globalThis.RD_JD_LOADER = Object.freeze({
     getStatus,
     isAllowed: () => Boolean(allowedProfile()),
-    canSendToJD: () => allowedProfile()?.jdownloaderEndpoint === profile.jdownloaderEndpoint,
+    canSendToJD: () => Boolean(profile && allowedProfile()?.jdownloaderEndpoint === profile.jdownloaderEndpoint),
     onAccessChange(callback) { accessChanged = callback; },
-    onStatusChange(callback) {
-      refreshSettings = callback;
-      if (typeof GM_addValueChangeListener === 'function') {
-        GM_addValueChangeListener(STORAGE.status, (_key, _old, _next, remote) => {
-          if (remote) callback();
-        });
-      }
-    }
+    onStatusChange(callback) { refreshSettings = callback; }
   });
 
-  function sharedCoreVersion(source) {
-    const header = String(source || '').match(/^\/\/ ==UserScript==\r?\n([\s\S]*?)^\/\/ ==\/UserScript==[ \t]*\r?$/m)?.[1] || '';
+  function validateCore(source) {
+    if (typeof source !== 'string' || source.length < 1_000 || source.length > 500_000 ||
+        !source.includes('// @name         Real-Debrid OAuth + JDownloader (Shared Core)') ||
+        !source.includes('// @namespace    shared.real-debrid.jdownloader') ||
+        !source.includes('globalThis.RD_JD_CONFIG')) return null;
+    const header = source.match(/^\/\/ ==UserScript==\r?\n([\s\S]*?)^\/\/ ==\/UserScript==[ \t]*\r?$/m)?.[1] || '';
     const versions = [...header.matchAll(/^\/\/[ \t]*@version[ \t]+([^\r\n]*)/gm)];
-    const value = versions[0]?.[1].trim() || '';
+    const version = versions[0]?.[1].trim() || '';
     // Match the semantic-version contract enforced by the exact-base PR guard.
     const number = '(?:0|[1-9][0-9]*)';
     const prerelease = '(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)';
     const semver = new RegExp(`^${number}\\.${number}\\.${number}(?:-${prerelease}(?:\\.${prerelease})*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$`);
-    return versions.length === 1 && semver.test(value) ? value : '';
-  }
-
-  function isValidSharedCore(source) {
-    if (typeof source !== 'string' || source.length < 1_000 || source.length > 500_000) return false;
-    if (!source.includes('// @name         Real-Debrid OAuth + JDownloader (Shared Core)')) return false;
-    if (!source.includes('// @namespace    shared.real-debrid.jdownloader')) return false;
-    if (!sharedCoreVersion(source)) return false;
-    if (!source.includes('globalThis.RD_JD_CONFIG')) return false;
-
+    if (versions.length !== 1 || !semver.test(version)) return null;
     try {
       new Function(source);
-      return true;
+      return { source, version };
     } catch {
-      return false;
+      return null;
     }
   }
 
-  function restoreBackup(source, failedVersion = '') {
-    if (GM_getValue(STORAGE.source, '') !== source) return '';
-    const backup = GM_getValue(STORAGE.backup, '');
-    const recovered = backup !== source && isValidSharedCore(backup) ? sharedCoreVersion(backup) : '';
-    GM_deleteValue(STORAGE.etag);
-    if (recovered) {
-      GM_setValue(STORAGE.started, recovered);
-      GM_setValue(STORAGE.source, backup);
-    } else {
-      GM_deleteValue(STORAGE.source);
-      GM_deleteValue(STORAGE.started);
-    }
-    GM_deleteValue(STORAGE.backup);
-    // Only quarantine a release when we have a working alternative.
-    saveStatus({ ...getStatus(), available: recovered, failedVersion: recovered ? failedVersion : '' });
-    return recovered ? backup : '';
+  function cachedSource() {
+    const value = GM_getValue(STORAGE.source, '');
+    return typeof value === 'string' ? value : null;
   }
 
-  function readCachedSource() {
-    const source = GM_getValue(STORAGE.source, '');
-    if (isValidSharedCore(source)) return source;
-    if (source) {
+  function readCachedCore() {
+    const source = cachedSource();
+    if (source === '') return null;
+    const core = validateCore(source);
+    if (!core && cachedSource() === source) {
       console.warn('[RD + JD loader] Discarded an invalid cached shared core.');
-      return restoreBackup(source);
+      GM_deleteValue(STORAGE.etag);
+      GM_deleteValue(STORAGE.source);
+      const status = getStatus();
+      if (status.available) GM_setValue(STORAGE.status, { ...status, available: '' });
     }
-    return '';
+    return core;
   }
 
-  // Bind the request guard for both current and rollback builds. The core
-  // remains trusted executable code, not an untrusted sandbox guest.
+  // Direct eval binds the request and menu guards for older cached cores too.
   function runCore(source, GM_xmlhttpRequest, GM_registerMenuCommand) {
-    return eval(`${source}\n//# sourceURL=real-debrid-jdownloader.user.js`);
+    eval(`${source}\n//# sourceURL=real-debrid-jdownloader.user.js`);
   }
 
-  // Callers validate source when reading the cache or receiving an update.
-  function executeSharedCore(source) {
-    if (executionAttempted) return source;
+  function executeSharedCore(core) {
+    if (profile || !core) return;
     const current = allowedProfile();
-    if (!current) return source;
+    if (!current) return;
+    // Bind before execution. Even a partial startup may install menus and observers.
     profile = current;
     globalThis.RD_JD_CONFIG = profile;
-    executionAttempted = true;
     try {
-      // New cores return false for excluded pages. Legacy cores return undefined.
-      if (runCore(source, coreRequest, coreMenu) === false) return source;
+      runCore(core.source, coreRequest, coreMenu);
     } catch (error) {
       console.error('[RD + JD loader] Could not start the shared script.', error);
-      // A partial startup may already have installed menus and observers.
-      // Restore the cache now, but never inject a second core into this page.
-      const version = sharedCoreVersion(source);
-      if (GM_getValue(STORAGE.started, '') !== version) return restoreBackup(source, version);
-      return source;
     }
-    const version = sharedCoreVersion(source);
-    if (GM_getValue(STORAGE.started, '') !== version && GM_getValue(STORAGE.source, '') === source) {
-      GM_setValue(STORAGE.started, version);
-    }
-    return source;
-  }
-
-  function responseHeader(response, headerName) {
-    const target = headerName.toLowerCase();
-    for (const line of String(response.responseHeaders || '').split(/\r?\n/)) {
-      const separator = line.indexOf(':');
-      if (separator < 0 || line.slice(0, separator).trim().toLowerCase() !== target) continue;
-      return line.slice(separator + 1).trim();
-    }
-    return '';
   }
 
   function notifyManual(message) {
     window.alert(`[RD + JD loader] ${message}`);
   }
 
-  function due(source) {
+  function due(core) {
     const lastAttempt = Number(GM_getValue(STORAGE.lastAttempt, 0)) || 0;
     const age = Date.now() - lastAttempt;
-    return age < 0 || age >= (source ? UPDATE_INTERVAL : EMPTY_CACHE_RETRY_INTERVAL);
+    return age < 0 || age >= (core ? UPDATE_INTERVAL : EMPTY_CACHE_RETRY_INTERVAL);
   }
 
   function activeOwner() {
@@ -311,7 +261,7 @@
     return remaining > 0 && remaining <= LEASE_DURATION ? lease.owner : null;
   }
 
-  function checkForSharedCoreUpdate(previousSource, manual = false) {
+  function checkForSharedCoreUpdate(cached, manual = false) {
     if (activeOwner()) {
       if (manual) notifyManual('An update check is already running.');
       return;
@@ -330,16 +280,17 @@
         GM_deleteValue(STORAGE.lease);
         return;
       }
-      if ((!manual && !due(previousSource)) || GM_getValue(STORAGE.source, '') !== previousSource) {
+      if ((!manual && !due(cached)) || cachedSource() !== (cached?.source ?? '')) {
         GM_deleteValue(STORAGE.lease);
         if (manual) notifyManual('The cached core changed in another tab. Reload to use it.');
         return;
       }
-      requestUpdate(previousSource, manual, owner);
+      requestUpdate(cached, manual, owner);
     }, 100);
   }
 
-  function requestUpdate(previousSource, manual, owner) {
+  function requestUpdate(cached, manual, owner) {
+    const previousSource = cached?.source ?? '';
     GM_setValue(STORAGE.lastAttempt, Date.now());
     const etag = previousSource ? GM_getValue(STORAGE.etag, '') : '';
     const headers = {
@@ -355,7 +306,7 @@
     function fail(message, error) {
       if (activeOwner() !== owner) return;
       GM_deleteValue(STORAGE.lease);
-      const suffix = previousSource ? ' The cached core remains active.' : '';
+      const suffix = cached ? ' The cached core was kept.' : '';
       console.warn(`[RD + JD loader] ${message}${suffix}`, error || '');
       if (manual) notifyManual(`${message}${suffix}`);
     }
@@ -368,37 +319,25 @@
         timeout: REQUEST_TIMEOUT,
         onload(response) {
           if (activeOwner() !== owner) return;
-          if (GM_getValue(STORAGE.source, '') !== previousSource) return fail('The cached core changed during the check.');
-          const current = response.status === 304 && Boolean(previousSource);
+          if (cachedSource() !== previousSource) return fail('The cached core changed during the check.');
+          const current = response.status === 304 && Boolean(cached);
           if (!current && response.status !== 200) return fail(`GitHub returned HTTP ${response.status}.`);
 
-          const nextSource = current ? previousSource : response.responseText;
-          if (!current && !isValidSharedCore(nextSource)) {
-            return fail('GitHub returned an invalid shared core; it was not saved.');
-          }
+          const changed = !current && response.responseText !== previousSource;
+          const next = changed ? validateCore(response.responseText) : cached;
+          if (!next) return fail('GitHub returned an invalid shared core; it was not saved.');
 
-          const version = sharedCoreVersion(nextSource);
-          if (getStatus().failedVersion === version && previousSource) {
-            return fail(`Shared core ${version} failed to start previously. Waiting for a newer release.`);
-          }
-          const changed = nextSource !== previousSource;
-          if (changed) {
-            // A second check before reload must never promote an untried build.
-            if (previousSource && GM_getValue(STORAGE.started, '') === sharedCoreVersion(previousSource)) {
-              GM_setValue(STORAGE.backup, previousSource);
-            }
-            GM_deleteValue(STORAGE.started);
-            GM_deleteValue(STORAGE.etag);
-            GM_setValue(STORAGE.source, nextSource);
-          }
+          const { source, version } = next;
           if (!current) {
-            const nextEtag = responseHeader(response, 'etag');
+            const nextEtag = response.responseHeaders?.match(/^[ \t]*etag[ \t]*:([^\r\n]*)/im)?.[1].trim();
+            if (changed) GM_setValue(STORAGE.source, source);
             if (nextEtag) GM_setValue(STORAGE.etag, nextEtag);
             else GM_deleteValue(STORAGE.etag);
           }
           GM_deleteValue(STORAGE.lease);
-          saveStatus({ available: version, lastSuccess: Date.now() });
-          if (!manual && !previousSource) executeSharedCore(nextSource);
+          GM_setValue(STORAGE.status, { available: version, lastSuccess: Date.now() });
+          refreshSettings?.();
+          if (!manual && !cached) executeSharedCore(next);
           if (manual) {
             notifyManual(changed
               ? `Shared core ${version} was saved. Reload the page to use it.`
@@ -423,13 +362,18 @@
   }
 
   GM_registerMenuCommand('Check for shared-core updates now', () => {
-    if (allowedProfile()) checkForSharedCoreUpdate(readCachedSource(), true);
+    if (allowedProfile()) checkForSharedCoreUpdate(readCachedCore(), true);
   });
 
   // Notifications can arrive late or be missed while a page is frozen.
   // Always read storage, never apply an event's possibly stale payload.
   if (typeof GM_addValueChangeListener === 'function') {
     GM_addValueChangeListener(PROFILE_KEY, reconcileProfile);
+    GM_addValueChangeListener(STORAGE.status, (_key, _old, _next, remote) => {
+      if (!remote) return;
+      if (profile) refreshSettings?.();
+      else reconcileProfile(); // Another tab populated an empty cache.
+    });
   }
   window.addEventListener?.('focus', reconcileProfile);
   window.addEventListener?.('pageshow', reconcileProfile);
@@ -437,14 +381,7 @@
     if (!window.document.hidden) reconcileProfile();
   });
 
-  let cachedSource = readCachedSource();
-  if (cachedSource) {
-    cachedSource = executeSharedCore(cachedSource);
-  } else if (typeof GM_addValueChangeListener === 'function') {
-    // Other first-install tabs can use the winner's response without a reload.
-    GM_addValueChangeListener(STORAGE.status, (_key, _old, _next, remote) => {
-      if (remote && !executionAttempted) reconcileProfile();
-    });
-  }
-  if (due(cachedSource) && allowedProfile()) checkForSharedCoreUpdate(cachedSource);
+  const cached = readCachedCore();
+  if (cached) executeSharedCore(cached);
+  if (due(cached) && allowedProfile()) checkForSharedCoreUpdate(cached);
 })();
