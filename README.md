@@ -2,7 +2,7 @@
 
 This repository contains the shared, endpoint-free core for a Tampermonkey userscript that adds Real-Debrid and JDownloader buttons beside supported host links. JDownloader success is shown only after its configured endpoint returns HTTP 2xx and the Flash interface reports `success`.
 
-## Downloading with shared core 7.7.8
+## Downloading with shared core 7.7.9
 
 **Download** unlocks the link with Real-Debrid and opens it locally. **Send to JD** sends the original supported URL to JDownloader. Each destination tracks its own results. A JDownloader send never prevents a local download.
 
@@ -59,7 +59,7 @@ Install the [standard loader](https://raw.githubusercontent.com/gusthedev/real-d
 
 ## Changes in open tabs
 
-After Tampermonkey updates the existing script and the shared core is cached, reload older tabs once to run **loader 1.3.4 and core 7.7.8** together. The loader guards API requests even with a cached older core. The core also guards browser downloads, pending actions and controls. Both loader identities keep their existing settings and OAuth sessions.
+After Tampermonkey updates the existing script and the shared core is cached, reload older tabs once to run **loader 1.3.4 and core 7.7.9** together. The loader guards API requests even with a cached older core. The core also guards browser downloads, pending actions and controls. Both loader identities keep their existing settings and OAuth sessions.
 
 - Adding an exclusion hides the controls and stops new requests on the domain and its subdomains as soon as the change is visible to that tab. A missing or invalid profile also blocks requests. The loader checks storage before starting the core and before sending requests. It rechecks on settings notifications, page restoration, focus and return to a visible tab. There is no polling.
 - Downloads already handed to the browser or JDownloader continue. An outstanding token refresh can save rotated credentials. An update already in flight can populate the shared cache without starting the core on an excluded page. Excluding a page cannot retract links already revealed.

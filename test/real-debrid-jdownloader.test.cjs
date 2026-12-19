@@ -224,16 +224,6 @@ function createHarness(options = {}) {
   window.self = window;
   window.top = window;
 
-  const requestHandler = options.requestHandler || ((request) => {
-    const body = new URLSearchParams(request.data || '');
-    request.onload({
-      status: 200,
-      statusText: 'OK',
-      responseText: body.get('urls') ? 'success' : 'failed',
-      finalUrl: request.url
-    });
-  });
-
   const context = {
     URL,
     URLSearchParams,
@@ -265,7 +255,7 @@ function createHarness(options = {}) {
       storageWrites.push({ key, value });
       const previous = storage.get(key);
       storage.set(key, value);
-      storageView.set(key, value);
+      if (storageView !== storage) storageView.set(key, value);
       for (const listener of events.listeners.filter(listener => listener.key === key)) {
         const next = structuredClone(value);
         const old = structuredClone(previous);
@@ -283,7 +273,6 @@ function createHarness(options = {}) {
     ...(options.withoutValueListener ? {} : {
       GM_addValueChangeListener(key, callback) {
         events.listeners.push({ key, callback, instance, view: storageView });
-        return events.listeners.length;
       }
     }),
     GM_registerMenuCommand(label, callback) {
@@ -291,7 +280,7 @@ function createHarness(options = {}) {
     },
     GM_xmlhttpRequest(request) {
       requests.push(request);
-      requestHandler(request);
+      options.requestHandler?.(request);
     }
   };
 
@@ -344,7 +333,7 @@ test('overlapping startup discovery and manual refresh keep the latest requested
         const newLink = createAnchorWrapper('https://new.example/file');
         const h = createHarness({
           storage: { rdHosts: withCache ? ['cached.example'] : [], rdHostsUpdated: 0 },
-          links: [oldLink, newLink], requestHandler() {}
+          links: [oldLink, newLink]
         });
         assert.equal(h.requests.length, 1);
         const manual = h.menuCommands.get('Refresh Real-Debrid supported hosts')();
@@ -388,7 +377,7 @@ test('consecutive manual supported-host refreshes reconcile controls using only 
       const timers = [];
       const h = createHarness({
         storage: { ...savedSession, rdHosts: ['files.example', 'keep.example'] },
-        links: [removed, retained, added, obsolete], requestHandler() {},
+        links: [removed, retained, added, obsolete],
         setTimeout(callback, milliseconds) { timers.push({ callback, milliseconds }); }
       });
       await settle();
@@ -452,7 +441,7 @@ test('superseded supported-host failures cannot disturb a newer successful manua
         const link = createAnchorWrapper('https://new.example/file');
         const h = createHarness({
           storage: { rdHosts: ['cached.example'], rdHostsUpdated: automatic ? 0 : Date.now() },
-          links: [link], requestHandler() {}
+          links: [link]
         });
         await settle();
         const refresh = h.menuCommands.get('Refresh Real-Debrid supported hosts');
@@ -489,7 +478,7 @@ test('a failed newest supported-host refresh retains the accepted cache without 
         const current = createAnchorWrapper('https://new.example/file');
         const h = createHarness({
           storage: { rdHosts: cachedHosts, rdHostsUpdated: 0 },
-          links: [cached, old, current], requestHandler() {}
+          links: [cached, old, current]
         });
         const refresh = h.menuCommands.get('Refresh Real-Debrid supported hosts');
         const manual = refresh();
@@ -529,7 +518,7 @@ test('automatic supported-host callers share pending discovery and stale cleanup
     await t.test(staleFails ? 'stale failure' : 'stale success', async () => {
       const h = createHarness({
         storage: { rdHosts: [], rdHostsUpdated: 0 }, confirmResult: false,
-        links: [createAnchorWrapper('https://new.example/file')], requestHandler() {}
+        links: [createAnchorWrapper('https://new.example/file')]
       });
       const sendAll = h.menuCommands.get('Send all supported page links to JDownloader');
       sendAll();
@@ -883,7 +872,7 @@ async function finishAuthorization(harness, codeIndex = 0, credentialsIndex = 0,
 
 test('disconnect prevents a shared pending refresh from restoring credentials or unlocking links', async () => {
   const links = [createAnchorWrapper('https://files.example/a'), createAnchorWrapper('https://files.example/b')];
-  const harness = createHarness({ storage: oauthSession(), links, requestHandler() {} });
+  const harness = createHarness({ storage: oauthSession(), links });
   await settle();
   await Promise.all(links.map(clickRealDebrid));
   const refresh = await pendingRequest(harness, '/token');
@@ -904,7 +893,7 @@ test('disconnect prevents a shared pending refresh from restoring credentials or
 test('disconnect clears immediately and late remote invalidation cannot erase a reconnection', async t => {
   for (const fails of [false, true]) {
     await t.test(fails ? 'remote failure' : 'remote success', async () => {
-      const harness = createHarness({ storage: oauthSession(true), immediateTimers: true, requestHandler() {} });
+      const harness = createHarness({ storage: oauthSession(true), immediateTimers: true });
       const disconnect = harness.menuCommands.get(disconnectCommand)();
       const invalidation = await pendingRequest(harness, '/disable_access_token');
       assertDisconnected(harness);
@@ -927,7 +916,7 @@ test('disconnect clears immediately and late remote invalidation cannot erase a 
 test('disconnect cancels every pending device-authorization stage and allows a fresh connection', async t => {
   for (const stage of ['/device/code', '/device/credentials', '/token']) {
     await t.test(stage, async () => {
-      const harness = createHarness({ immediateTimers: true, requestHandler() {} });
+      const harness = createHarness({ immediateTimers: true });
       const connection = harness.menuCommands.get(connectCommand)();
       if (stage !== '/device/code') respondToDeviceAuthorization(await pendingRequest(harness, '/device/code'));
       if (stage === '/token') respondToDeviceAuthorization(await pendingRequest(harness, '/device/credentials'));
@@ -954,7 +943,7 @@ test('disconnect cancels every pending device-authorization stage and allows a f
 
 test('disconnect during the authorization polling delay prevents another poll', async () => {
   const timers = [];
-  const harness = createHarness({ setTimeout: callback => timers.push(callback), requestHandler() {} });
+  const harness = createHarness({ setTimeout: callback => timers.push(callback) });
   const connection = harness.menuCommands.get(connectCommand)();
   respondToDeviceAuthorization(await pendingRequest(harness, '/device/code'));
   await settle();
@@ -969,7 +958,7 @@ test('disconnect during the authorization polling delay prevents another poll', 
 });
 
 test('a late cancelled authorization cannot release the newer connection promise', async () => {
-  const harness = createHarness({ immediateTimers: true, requestHandler() {} });
+  const harness = createHarness({ immediateTimers: true });
   const oldConnection = harness.menuCommands.get(connectCommand)();
   respondToDeviceAuthorization(await pendingRequest(harness, '/device/code'));
   respondToDeviceAuthorization(await pendingRequest(harness, '/device/credentials'));
@@ -1000,7 +989,7 @@ test('late refresh outcomes cannot mutate a reconnected session or release its p
   for (const [name, complete] of outcomes) {
     await t.test(name, async () => {
       const links = ['a', 'b', 'c'].map(name => createAnchorWrapper(`https://files.example/${name}`));
-      const harness = createHarness({ storage: oauthSession(), links, immediateTimers: true, requestHandler() {} });
+      const harness = createHarness({ storage: oauthSession(), links, immediateTimers: true });
       await settle();
       await clickRealDebrid(links[0]);
       const oldRefresh = await pendingRequest(harness, '/token');
@@ -1040,7 +1029,7 @@ test('an API response arriving after disconnect cannot trigger refresh, authoriz
   for (const status of [200, 401]) {
     await t.test(`HTTP ${status}`, async () => {
       const link = createAnchorWrapper('https://files.example/a');
-      const harness = createHarness({ storage: oauthSession(true), links: [link], requestHandler() {} });
+      const harness = createHarness({ storage: oauthSession(true), links: [link] });
       await settle();
       await clickRealDebrid(link);
       const api = await pendingRequest(harness, '/unrestrict/link');
@@ -1059,8 +1048,8 @@ test('an API response arriving after disconnect cannot trigger refresh, authoriz
 });
 
 test('disconnect in another tab supersedes pending authorization and permits a new connection', async () => {
-  const first = createHarness({ immediateTimers: true, requestHandler() {} });
-  const second = createHarness({ sharedStorage: first.storage, immediateTimers: true, requestHandler() {} });
+  const first = createHarness({ immediateTimers: true });
+  const second = createHarness({ sharedStorage: first.storage, immediateTimers: true });
   const oldConnection = first.menuCommands.get(connectCommand)();
   respondToDeviceAuthorization(await pendingRequest(first, '/device/code'));
   respondToDeviceAuthorization(await pendingRequest(first, '/device/credentials'));
@@ -1085,8 +1074,8 @@ test('overlapping refreshes in different tabs cannot overwrite or invalidate a n
     await t.test(invalid ? 'late bad-token response' : 'late success', async () => {
       const firstLink = createAnchorWrapper('https://files.example/a');
       const secondLink = createAnchorWrapper('https://files.example/b');
-      const first = createHarness({ storage: oauthSession(), links: [firstLink], requestHandler() {} });
-      const second = createHarness({ sharedStorage: first.storage, links: [secondLink], requestHandler() {} });
+      const first = createHarness({ storage: oauthSession(), links: [firstLink] });
+      const second = createHarness({ sharedStorage: first.storage, links: [secondLink] });
       await settle();
       await Promise.all([clickRealDebrid(firstLink), clickRealDebrid(secondLink)]);
       respondJson(await pendingRequest(first, '/token'), 200, {
@@ -1138,86 +1127,44 @@ test('bulk command deduplicates supported links and sends them in one POST', asy
   await settle();
 
   harness.menuCommands.get('Send all supported page links to JDownloader')();
-  await settle();
+  const request = await pendingRequest(harness, '/flash/add');
 
   assert.equal(harness.confirmations.length, 1);
   assert.match(harness.confirmations[0], /1 unique supported link/);
   assert.equal(harness.requests.length, 1);
-  assert.equal(harness.requests[0].method, 'POST');
-  const body = new URLSearchParams(harness.requests[0].data);
+  assert.equal(request.method, 'POST');
+  const body = new URLSearchParams(request.data);
   assert.equal(body.get('source'), 'Tampermonkey');
   assert.equal(body.get('urls'), 'https://files.example/a');
+  request.onload({ status: 200, statusText: 'OK', responseText: 'success', finalUrl: request.url });
+  await settle();
   assert.match(harness.alerts.at(-1), /accepted.*HTTP 200.*success/i);
 });
 
-test('JDownloader HTTP failures are reported instead of showing success', async () => {
-  const harness = createHarness({
-    requestHandler(request) {
-      request.onload({
-        status: 503,
-        statusText: 'Service Unavailable',
-        responseText: '',
-        finalUrl: request.url
-      });
-    }
+for (const [name, response, expectedError] of [
+  ['JDownloader HTTP failures are reported instead of showing success',
+    { status: 503, statusText: 'Service Unavailable', responseText: '' }, /HTTP 503/],
+  ['JDownloader interface-level failure is rejected even with HTTP 200',
+    { status: 200, statusText: 'OK', responseText: 'failed' }, /did not accept/i],
+  ['cross-origin authentication redirects are not treated as JDownloader success',
+    { status: 200, statusText: 'OK', responseText: '<html>Sign in</html>', finalUrl: 'https://login.example.com/' }, /redirected away/i]
+]) {
+  test(name, async () => {
+    const harness = createHarness();
+    await settle();
+    const link = createAnchorWrapper('https://files.example/a');
+    harness.document.links = [link];
+    harness.observations[0].callback([{ type: 'attributes', target: link }]);
+
+    harness.menuCommands.get('Send all supported page links to JDownloader')();
+    const request = await pendingRequest(harness, '/flash/add');
+    request.onload({ finalUrl: request.url, ...response });
+    await settle();
+
+    assert.match(harness.alerts.at(-1), expectedError);
+    assert.doesNotMatch(harness.alerts.at(-1), /accepted/i);
   });
-  await settle();
-  const link = createAnchorWrapper('https://files.example/a');
-  harness.document.links = [link];
-  harness.observations[0].callback([{ type: 'attributes', target: link }]);
-
-  harness.menuCommands.get('Send all supported page links to JDownloader')();
-  await settle();
-
-  assert.match(harness.alerts.at(-1), /HTTP 503/);
-  assert.doesNotMatch(harness.alerts.at(-1), /accepted/i);
-});
-
-test('JDownloader interface-level failure is rejected even with HTTP 200', async () => {
-  const harness = createHarness({
-    requestHandler(request) {
-      request.onload({
-        status: 200,
-        statusText: 'OK',
-        responseText: 'failed',
-        finalUrl: request.url
-      });
-    }
-  });
-  await settle();
-  const link = createAnchorWrapper('https://files.example/a');
-  harness.document.links = [link];
-  harness.observations[0].callback([{ type: 'attributes', target: link }]);
-
-  harness.menuCommands.get('Send all supported page links to JDownloader')();
-  await settle();
-
-  assert.match(harness.alerts.at(-1), /did not accept/i);
-  assert.doesNotMatch(harness.alerts.at(-1), /accepted/i);
-});
-
-test('cross-origin authentication redirects are not treated as JDownloader success', async () => {
-  const harness = createHarness({
-    requestHandler(request) {
-      request.onload({
-        status: 200,
-        statusText: 'OK',
-        responseText: '<html>Sign in</html>',
-        finalUrl: 'https://login.example.com/'
-      });
-    }
-  });
-  await settle();
-  const link = createAnchorWrapper('https://files.example/a');
-  harness.document.links = [link];
-  harness.observations[0].callback([{ type: 'attributes', target: link }]);
-
-  harness.menuCommands.get('Send all supported page links to JDownloader')();
-  await settle();
-
-  assert.match(harness.alerts.at(-1), /redirected away/i);
-  assert.doesNotMatch(harness.alerts.at(-1), /accepted/i);
-});
+}
 
 test('status command reports state without revealing stored OAuth values', async () => {
   const secret = 'generated-client-secret-value';
@@ -1234,6 +1181,8 @@ test('status command reports state without revealing stored OAuth values', async
   await settle();
 
   harness.menuCommands.get('Show status and test JDownloader endpoint')();
+  const request = await pendingRequest(harness, '/flash/add');
+  request.onload({ status: 200, statusText: 'OK', responseText: 'failed', finalUrl: request.url });
   await settle();
 
   const report = harness.alerts.at(-1);
@@ -1243,7 +1192,7 @@ test('status command reports state without revealing stored OAuth values', async
   assert.match(report, /interface reachable \(HTTP 200; failed\)/);
   assert.doesNotMatch(report, new RegExp(secret));
   assert.doesNotMatch(report, new RegExp(token));
-  const body = new URLSearchParams(harness.requests[0].data);
+  const body = new URLSearchParams(request.data);
   assert.equal(body.get('urls'), '');
   assert.equal(body.get('source'), 'Tampermonkey status check');
 });
@@ -1390,8 +1339,7 @@ async function createMutationHarness() {
   parent.append(link);
   const harness = createHarness({
     links: [link],
-    setTimeout: (callback, milliseconds) => { timers.push({ callback, milliseconds }); },
-    requestHandler() {}
+    setTimeout: (callback, milliseconds) => { timers.push({ callback, milliseconds }); }
   });
   harness.document.body.append(parent);
   await settle();
@@ -1609,10 +1557,10 @@ test('removal cleanup ignores untracked nodes, text, and injected controls', asy
 
 
 test('cross-tab refresh reconciles idle controls and dynamic links without another request', async () => {
-  const first = createHarness({ requestHandler() {} });
+  const first = createHarness();
   const removed = createAnchorWrapper('https://files.example/old');
   const added = createAnchorWrapper('https://new.example/new');
-  const second = createHarness({ sharedStorage: first.storage, links: [removed, added], immediateTimers: true, requestHandler() {} });
+  const second = createHarness({ sharedStorage: first.storage, links: [removed, added], immediateTimers: true });
   await settle();
   const original = assertControls(removed);
   const refresh = first.menuCommands.get('Refresh Real-Debrid supported hosts')();
@@ -1631,8 +1579,8 @@ test('cross-tab refresh reconciles idle controls and dynamic links without anoth
 });
 
 test('cross-tab older response cannot overwrite a newer successful refresh', async () => {
-  const first = createHarness({ requestHandler() {} });
-  const second = createHarness({ sharedStorage: first.storage, requestHandler() {} });
+  const first = createHarness();
+  const second = createHarness({ sharedStorage: first.storage });
   await settle();
   const older = first.menuCommands.get('Refresh Real-Debrid supported hosts')();
   const newer = second.menuCommands.get('Refresh Real-Debrid supported hosts')();
@@ -1655,8 +1603,8 @@ test('cross-tab request ordering rejects stale successes and failures in either 
   for (const newestFirst of [false, true]) {
     for (const [name, completeOld] of [['success', request => respondJson(request, 200, ['old.example'])], ...supportedHostFailures]) {
       await t.test(`${name}; ${newestFirst ? 'newer' : 'older'} finishes first`, async () => {
-        const first = createHarness({ requestHandler() {} });
-        const second = createHarness({ sharedStorage: first.storage, requestHandler() {} });
+        const first = createHarness();
+        const second = createHarness({ sharedStorage: first.storage });
         await settle();
         const older = first.menuCommands.get('Refresh Real-Debrid supported hosts')();
         const newer = second.menuCommands.get('Refresh Real-Debrid supported hosts')();
@@ -1682,9 +1630,9 @@ test('cross-tab newest failure preserves cache and permits recovery without revi
     for (const [name, fail] of supportedHostFailures) {
       await t.test(`${withCache ? 'cached' : 'empty'}: ${name}`, async () => {
         const savedSession = oauthSession(true);
-        const first = createHarness({ storage: { ...savedSession, rdHosts: withCache ? ['files.example'] : [], rdHostsUpdated: 0 }, requestHandler() {} });
+        const first = createHarness({ storage: { ...savedSession, rdHosts: withCache ? ['files.example'] : [], rdHostsUpdated: 0 } });
         const link = createAnchorWrapper('https://new.example/file');
-        const second = createHarness({ sharedStorage: first.storage, links: [link], requestHandler() {} });
+        const second = createHarness({ sharedStorage: first.storage, links: [link] });
         const manual = second.menuCommands.get('Refresh Real-Debrid supported hosts')();
         assert.equal(first.requests.length, 1);
         assert.equal(second.requests.length, 2);
@@ -1715,9 +1663,9 @@ test('simultaneous same-clock requests converge after stale storage reads and re
     for (const newestFails of [false, true]) {
       await t.test(`${reverse ? 'reversed' : 'ordered'} events, newest ${newestFails ? 'fails' : 'succeeds'}`, async () => {
         const now = Date.now();
-        const first = createHarness({ now, random: 0.1, isolatedStorageView: true, requestHandler() {} });
+        const first = createHarness({ now, random: 0.1, isolatedStorageView: true });
         const secondLink = createAnchorWrapper('https://new.example/file');
-        const second = createHarness({ now, random: 0.9, isolatedStorageView: true, sharedStorage: first.storage, links: [secondLink], requestHandler() {} });
+        const second = createHarness({ now, random: 0.9, isolatedStorageView: true, sharedStorage: first.storage, links: [secondLink] });
         await settle();
         first.events.paused = true;
         const older = first.menuCommands.get('Refresh Real-Debrid supported hosts')();
@@ -1745,12 +1693,12 @@ test('simultaneous same-clock requests converge after stale storage reads and re
 });
 
 test('delayed cache notifications do not roll back newer controls or trigger needless rescans', async () => {
-  const first = createHarness({ requestHandler() {} });
+  const first = createHarness();
   const removed = createAnchorWrapper('https://files.example/old');
   const retained = createAnchorWrapper('https://keep.example/file');
   const added = createAnchorWrapper('https://new.example/file');
   const timers = [];
-  const second = createHarness({ sharedStorage: first.storage, links: [removed, retained, added], setTimeout: (...args) => timers.push(args), requestHandler() {} });
+  const second = createHarness({ sharedStorage: first.storage, links: [removed, retained, added], setTimeout: (...args) => timers.push(args) });
   await settle();
   first.events.paused = true;
   let refresh = first.menuCommands.get('Refresh Real-Debrid supported hosts')();
@@ -1781,7 +1729,7 @@ test('delayed cache notifications do not roll back newer controls or trigger nee
 });
 
 test('new tabs consume the atomic cache and a pending or abandoned tab cannot block recovery', async () => {
-  const first = createHarness({ requestHandler() {} });
+  const first = createHarness();
   await settle();
   const accepted = first.menuCommands.get('Refresh Real-Debrid supported hosts')();
   respondJson(first.requests[0], 200, ['new.example']);
@@ -1791,7 +1739,7 @@ test('new tabs consume the atomic cache and a pending or abandoned tab cannot bl
   first.storage.set('rdHosts', ['legacy.example']);
   first.storage.set('rdHostsUpdated', Date.now() + 1_000_000);
   const link = createAnchorWrapper('https://new.example/file');
-  const second = createHarness({ sharedStorage: first.storage, links: [link], requestHandler() {}, confirmResult: false });
+  const second = createHarness({ sharedStorage: first.storage, links: [link], confirmResult: false });
   await settle();
   assertControls(link);
   assert.equal(second.requests.length, 0);
@@ -1813,10 +1761,10 @@ test('new tabs consume the atomic cache and a pending or abandoned tab cannot bl
 });
 
 test('logical request clock advances even when wall clock moves backward', async () => {
-  const first = createHarness({ now: Date.now() + 100_000, requestHandler() {} });
+  const first = createHarness({ now: Date.now() + 100_000 });
   const old = first.menuCommands.get('Refresh Real-Debrid supported hosts')();
   const clock = first.storage.get('rdSupportedHostsStateV1').requested.clock;
-  const second = createHarness({ now: Date.now(), sharedStorage: first.storage, requestHandler() {} });
+  const second = createHarness({ now: Date.now(), sharedStorage: first.storage });
   const current = second.menuCommands.get('Refresh Real-Debrid supported hosts')();
   assert.equal(first.storage.get('rdSupportedHostsStateV1').requested.clock, clock + 1);
   respondJson(second.requests[0], 200, ['new.example']);
@@ -1827,7 +1775,7 @@ test('logical request clock advances even when wall clock moves backward', async
 });
 
 test('loader without the new grant remains usable and explains how to enable live sync', async () => {
-  const h = createHarness({ withoutValueListener: true, requestHandler() {} });
+  const h = createHarness({ withoutValueListener: true });
   await settle();
   assert.match(h.logs[0].join(' '), /@grant GM_addValueChangeListener/);
   const old = h.menuCommands.get('Refresh Real-Debrid supported hosts')();
@@ -1841,7 +1789,7 @@ test('loader without the new grant remains usable and explains how to enable liv
 });
 
 test('malformed shared cache falls back to legacy data and is replaced on refresh', async () => {
-  const h = createHarness({ storage: { rdSupportedHostsStateV1: { requested: 'invalid', hosts: ['bad.example'] } }, requestHandler() {} });
+  const h = createHarness({ storage: { rdSupportedHostsStateV1: { requested: 'invalid', hosts: ['bad.example'] } } });
   await settle();
   const current = h.menuCommands.get('Refresh Real-Debrid supported hosts')();
   respondJson(h.requests[0], 200, ['new.example']);
@@ -1866,7 +1814,7 @@ test('warm and cold startup each scan the document once', async () => {
 test('a direct reconnect retires prior unlocks even without explicit disconnect', async t => {
   for (const status of [200, 401]) await t.test(String(status), async () => {
     const link = createAnchorWrapper('https://files.example/a');
-    const h = createHarness({ links: [link], immediateTimers: true, storage: oauthSession(true), requestHandler() {} });
+    const h = createHarness({ links: [link], immediateTimers: true, storage: oauthSession(true) });
     await settle();
     await clickRealDebrid(link);
     const original = await pendingRequest(h, '/unrestrict/link');
@@ -1885,7 +1833,7 @@ test('a direct reconnect retires prior unlocks even without explicit disconnect'
 });
 
 test('device login cannot inherit a prior refresh token on incomplete authorization', async () => {
-  const h = createHarness({ storage: oauthSession(true), immediateTimers: true, requestHandler() {} });
+  const h = createHarness({ storage: oauthSession(true), immediateTimers: true });
   const saved = new Map(h.storage);
   const connection = h.menuCommands.get(connectCommand)();
   respondToDeviceAuthorization(await pendingRequest(h, '/device/code'));
@@ -1897,7 +1845,7 @@ test('device login cannot inherit a prior refresh token on incomplete authorizat
 });
 
 test('an aborted request releases the shared host request and permits recovery', async () => {
-  const h = createHarness({ storage: { rdHosts: [], rdHostsUpdated: 0 }, requestHandler() {} });
+  const h = createHarness({ storage: { rdHosts: [], rdHostsUpdated: 0 } });
   h.requests[0].onabort();
   await settle();
   const refresh = h.menuCommands.get('Refresh Real-Debrid supported hosts')();
@@ -1910,7 +1858,7 @@ test('an aborted request releases the shared host request and permits recovery',
 // in-flight response less than a second after its request. No real waits.
 function expiryFixture(extra) {
   const timers = [];
-  const options = { now: Date.now(), setTimeout: fn => timers.push(fn), requestHandler() {}, ...extra };
+  const options = { now: Date.now(), setTimeout: fn => timers.push(fn), ...extra };
   const deadline = options.now + 600_000;
   const h = createHarness(options);
   const at = offset => { options.now = deadline + offset; };

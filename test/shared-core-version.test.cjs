@@ -1,38 +1,12 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { execFileSync, spawnSync } = require('node:child_process');
-const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = require('node:fs');
-const { tmpdir } = require('node:os');
-const { join, resolve, dirname } = require('node:path');
-const { pathToFileURL } = require('node:url');
+const { spawnSync } = require('node:child_process');
 const test = require('node:test');
-
-const script = resolve(__dirname, '../scripts/check-shared-core-version.cjs');
-const core = (version, body = '', runtime = version) =>
-    `// ==UserScript==\n// @version ${version}\n// ==/UserScript==\nconst CORE_VERSION = '${runtime}';\n${body}\n`;
+const { script, core, repository } = require('../scripts/version-fixture.cjs');
 
 function fixture(t) {
-    const root = mkdtempSync(join(tmpdir(), 'shared-core-version-'));
-    t.after(() => rmSync(root, { recursive: true, force: true }));
-    const repo = join(root, 'repo');
-    mkdirSync(repo);
-    const git = (...args) => execFileSync('git', args, {
-        cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']
-    }).trim();
-    git('init', '-q', '--initial-branch=main');
-    const commit = files => {
-        for (const [file, content] of Object.entries(files)) {
-            const path = join(repo, file);
-            mkdirSync(dirname(path), { recursive: true });
-            if (content === null) rmSync(path);
-            else writeFileSync(path, content);
-        }
-        git('add', '.');
-        git('-c', 'user.name=Guard Test', '-c', 'user.email=guard@example.invalid',
-            'commit', '--no-gpg-sign', '-qm', 'fixture');
-        return git('rev-parse', 'HEAD');
-    };
+    const { repo, git, commit, merge, shallowClone } = repository(t);
     const base = commit({ 'core.user.js': core('1.2.3') });
     const check = (head, constant, cwd = repo, baseSha = base) => {
         const result = spawnSync(process.execPath,
@@ -41,12 +15,7 @@ function fixture(t) {
         assert.ifError(result.error);
         return result;
     };
-    const merge = branch => {
-        git('-c', 'user.name=Guard Test', '-c', 'user.email=guard@example.invalid',
-            'merge', '--no-ff', '--no-gpg-sign', '-qm', 'merge fixture', branch);
-        return git('rev-parse', 'HEAD');
-    };
-    return { root, repo, git, commit, merge, base, check };
+    return { repo, git, commit, merge, base, check, shallowClone };
 }
 
 test('dependency, workflow, documentation, and loader-only changes need no core bump', t => {
@@ -122,14 +91,10 @@ test('missing fetched base or deleted core fails rather than silently skipping',
 test('depth-one checkout plus exact shallow base fetch is sufficient', t => {
     const f = fixture(t);
     const head = f.commit({ 'core.user.js': core('1.2.4') });
-    const shallow = join(f.root, 'shallow');
-    f.git('clone', '-q', '--depth=1', pathToFileURL(f.repo).href, shallow);
-    const git = (...args) => execFileSync('git', args, {
-        cwd: shallow, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']
-    }).trim();
-    git('fetch', '--no-tags', '--depth=1', 'origin', f.base);
-    assert.equal(git('rev-parse', '--is-shallow-repository'), 'true');
-    const result = f.check(head, true, shallow);
+    const { checkout, runGit } = f.shallowClone();
+    runGit('fetch', '--no-tags', '--depth=1', 'origin', f.base);
+    assert.equal(runGit('rev-parse', '--is-shallow-repository'), 'true');
+    const result = f.check(head, true, checkout);
     assert.equal(result.status, 0, result.stderr);
 });
 

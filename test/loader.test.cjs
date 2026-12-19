@@ -4,9 +4,9 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const loaderSource = fs.readFileSync(
-  path.join(__dirname, '..', 'real-debrid-jdownloader-loader.user.js'), 'utf8'
-);
+const readFile = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+const loaderSource = readFile('real-debrid-jdownloader-loader.user.js');
+const compat = readFile('real-debrid-jdownloader-loader.example.user.js');
 const SHARED_SCRIPT_URL = 'https://api.github.com/repos/gusthedev/real-debrid-jdownloader-userscript/contents/real-debrid-jdownloader.user.js?ref=main';
 const NOW = 1_800_000_000_000;
 const HOUR = 60 * 60 * 1000;
@@ -323,7 +323,7 @@ test('offline startup keeps the cached core usable across a failed background ch
 });
 
 test('loader grants every privileged API required by the shared core', () => {
-  const coreSource = fs.readFileSync(path.join(__dirname, '..', 'real-debrid-jdownloader.user.js'), 'utf8');
+  const coreSource = readFile('real-debrid-jdownloader.user.js');
   const grants = source => [...source.matchAll(/^\/\/\s*@grant\s+(\S+)/gm)].map(match => match[1]);
   const loaderGrants = new Set(grants(loaderSource));
   for (const grant of grants(coreSource)) assert.ok(loaderGrants.has(grant), `loader must grant ${grant}`);
@@ -444,42 +444,41 @@ test('a partial startup cannot inject a second core on wake or prevent an update
 
 const setup = 'Configure JDownloader and exclusions';
 function configure(h, answers, approve = true) {
-  const prompts = [];
-  h.context.window.prompt = (label, initial) => {
-    prompts.push({ label, initial });
-    return answers.shift() ?? null;
-  };
+  let confirmation;
+  h.context.window.prompt = () => answers.shift() ?? null;
   h.context.window.confirm = message => {
-    prompts.push({ label: message });
+    confirmation = message;
     return approve;
   };
   h.menus.get(setup)();
-  return prompts;
+  return confirmation;
 }
 
 test('both existing identities use matching native release URLs and equivalent loader logic', () => {
-  const compat = fs.readFileSync(path.join(__dirname, '..', 'real-debrid-jdownloader-loader.example.user.js'), 'utf8');
   assert.equal(compat, require('../scripts/compat-loader.cjs')(loaderSource));
+  const published = readFile('loader-version.txt').trim();
+  assert.match(published, /^\d+\.\d+\.\d+$/);
   for (const [source, suffix, name, namespace] of [
     [loaderSource, '', 'Real-Debrid OAuth + JDownloader', 'https://tampermonkey.net/'],
     [compat, '.example', 'Real-Debrid OAuth + JDownloader Loader', 'local.real-debrid.jdownloader.loader']
   ]) {
-    const fields = key => source.split('\n').filter(line => line.startsWith('// @' + key + ' ')).map(line => line.slice(key.length + 4).trim());
+    const header = source.slice(0, source.indexOf('// ==/UserScript=='));
+    const fields = Map.groupBy(header.matchAll(/^\/\/ @(\w+)[ \t]+(.+)$/gm), match => match[1]);
+    const values = key => (fields.get(key) ?? []).map(match => match[2].trim());
     const url = 'https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader' + suffix + '.user.js';
-    assert.deepEqual(fields('name'), [name]);
-    assert.deepEqual(fields('namespace'), [namespace]);
-    const published = fs.readFileSync(path.join(__dirname, '..', 'loader-version.txt'), 'utf8').trim();
-    assert.match(published, /^\d+\.\d+\.\d+$/);
-    assert.deepEqual(fields('version'), [published]);
-    assert.deepEqual(fields('updateURL'), [url]);
-    assert.deepEqual(fields('downloadURL'), [url]);
-    assert.deepEqual(fields('connect'), ['api.github.com', 'api.real-debrid.com']);
-    assert.deepEqual(fields('match'), ['*://*/*']);
+    assert.deepEqual(values('name'), [name]);
+    assert.deepEqual(values('namespace'), [namespace]);
+    assert.deepEqual(values('version'), [published]);
+    assert.deepEqual(values('updateURL'), [url]);
+    assert.deepEqual(values('downloadURL'), [url]);
+    assert.deepEqual(values('connect'), ['api.github.com', 'api.real-debrid.com']);
+    assert.deepEqual(values('match'), ['*://*/*']);
     assert.match(source, /^\/\/ @noframes$/m);
     assert.doesNotMatch(source, /@require|@updateURL\s+none|jdownloaderEndpoint:\s*['"]/);
+    const exclusions = new Set(values('exclude'));
     for (const d of ['mdblist.com','imdb.com','soundcloud.com','mediafire.com','google.com','real-debrid.com',
       'icloud.com','apple.com','cnn.com','facebook.com','instagram.com','x.com','threads.net','chatgpt.com','youtube.com']) {
-      for (const pattern of ['*://' + d + '/*', '*://*.' + d + '/*']) assert.ok(fields('exclude').includes(pattern));
+      for (const pattern of ['*://' + d + '/*', '*://*.' + d + '/*']) assert.ok(exclusions.has(pattern));
     }
   }
 });
@@ -502,8 +501,8 @@ test('unconfigured or invalid profiles leave cached code, OAuth and network idle
 
 test('explicit configuration survives replacement and normalizes domain boundaries before any work', () => {
   const h = runLoader({}, {configured:false});
-  const prompts = configure(h, ['https://JD.invalid:8181/flash/add', ' .EXAMPLE.com.,example.com ']);
-  assert.match(prompts.at(-1).label, /jd\.invalid:8181\/flash\/add/);
+  const confirmation = configure(h, ['https://JD.invalid:8181/flash/add', ' .EXAMPLE.com.,example.com ']);
+  assert.match(confirmation, /jd\.invalid:8181\/flash\/add/);
   assert.deepEqual(structuredClone(h.storage.get(PROFILE)), configuredProfile);
   assert.equal(h.storage.size, 1);
   assert.equal(h.requests.length, 0);
@@ -513,13 +512,17 @@ test('explicit configuration survives replacement and normalizes domain boundari
     assert.equal(tab.requests.length, 0);
     assert.equal(tab.context.RD_JD_CONFIG, undefined);
   }
-  const updated = runLoader(h.storage, {configured:false, hostname:'notexample.com', script:loaderSource.replace('1.3.4','1.3.5')});
+  const script = loaderSource.replace(/^(\/\/ @version[ \t]+\d+\.\d+\.)(\d+)$/m,
+    (_, prefix, patch) => prefix + (Number(patch) + 1));
+  assert.notEqual(script, loaderSource);
+  const updated = runLoader(h.storage, {configured:false, hostname:'notexample.com', script});
   assertRequest(updated.requests[0]);
   respond(updated.requests[0], core());
   assert.equal(updated.context.RD_JD_CONFIG.jdownloaderEndpoint, configuredProfile.jdownloaderEndpoint);
   assert.ok(Object.isFrozen(updated.context.RD_JD_CONFIG.excludedDomains));
-  assert.ok(!JSON.stringify(updated.requests).includes('jd.invalid'));
-  assert.ok(!JSON.stringify(updated.requests).includes('example.com'));
+  const requests = JSON.stringify(updated.requests);
+  assert.ok(!requests.includes('jd.invalid'));
+  assert.ok(!requests.includes('example.com'));
 });
 
 test('cancellation, refusal, invalid endpoints and invalid exclusions never partially write settings', () => {
@@ -747,7 +750,6 @@ test('an older open configuration dialog cannot undo a newer exclusion', () => {
 });
 
 test('live startup recovers a missed cache fill once for both identities without a value listener', () => {
-  const compat = fs.readFileSync(path.join(__dirname, '..', 'real-debrid-jdownloader-loader.example.user.js'), 'utf8');
   for (const script of [loaderSource, compat]) {
     const h = runLoader({ [PROFILE]: configuredProfile, [STORAGE.lastAttempt]: NOW }, { script, withoutListener: true });
     h.storage.set(STORAGE.source, core());
