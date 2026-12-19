@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.7.5
+// @version      7.7.6
 // @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,8 +24,10 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '7.7.5';
+  const CORE_VERSION = '7.7.6';
   const loader = globalThis.RD_JD_LOADER;
+  // Tampermonkey runs the loader, which evaluates this core in the same scope.
+  const loaderVersion = typeof GM_info !== 'undefined' && GM_info?.script?.version;
   const RD_API_BASE = 'https://api.real-debrid.com/rest/1.0';
   const RD_OAUTH_BASE = 'https://api.real-debrid.com/oauth/v2';
   const RD_PUBLIC_CLIENT_ID = 'X245A4XAIBGVM';
@@ -1961,13 +1963,13 @@
     }));
     row('Supported hosts', describeHostCache(), command('Refresh', refreshHosts));
     const status = loader?.getStatus?.();
-    const updates = row('Shared core · Active version ' + CORE_VERSION,
+    const updates = row('Loader ' + (loaderVersion || 'unknown') + ' · Active core ' + CORE_VERSION,
       (typeof GM_addValueChangeListener === 'function' ? 'Live host sync on' : 'Live sync unavailable. Update your loader.') +
       (canShare ? ' · Temporary duplicate checks on' : ' · Duplicate checks in this tab only'));
     const detail = text => updates.append(element('span', 'sub', text));
     if (status) {
       const pending = status.available && status.available !== CORE_VERSION;
-      detail('Available version ' + (status.available || 'unknown') + (pending ? ' · Reload to use it' : ''));
+      detail('Available core ' + (status.available || 'unknown') + (pending ? ' · Reload to use it' : ''));
       detail('Last successful check ' + (status.lastSuccess ? new Date(status.lastSuccess).toLocaleString() : 'pending'));
     } else {
       detail('Update your local loader to 1.2.0 or later to see available updates and check times.');

@@ -30,7 +30,7 @@ function holdDelay(h, delay) {
   };
 }
 
-async function page(t, markup = sample, shared = storage(), { crypto = webcrypto, script = source } = {}) {
+async function page(t, markup = sample, shared = storage(), { crypto = webcrypto, script = source, info } = {}) {
   const dom = new JSDOM('<main>' + markup + '</main>', {
     url: 'https://page.example/library', runScripts: 'outside-only', pretendToBeVisual: true
   });
@@ -93,6 +93,7 @@ async function page(t, markup = sample, shared = storage(), { crypto = webcrypto
     w.close();
     assert.deepEqual(errors, []);
   });
+  if (info) w.GM_info = info;
   w.eval(script);
   await tick();
   const get = s => root.querySelector(s);
@@ -230,15 +231,16 @@ test('timeouts are uncertain, rejected requests are retryable, and failures neve
   assert.equal(h.requests.length, 2);
 });
 
-test('loader and core show pending and available versions live in Settings across tabs', async t => {
+test('Settings keeps each tab’s loader and active core separate from shared updates', async t => {
   const shared = liveStorage();
   const prefix = 'rdJdLoader.sharedCore.';
-  const a = await page(t, sample, shared, { script: loader });
-  const b = await page(t, sample, shared, { script: loader });
+  const info = version => ({ version: '5.4.0', script: { version } });
+  const a = await page(t, sample, shared, { script: loader, info: info('1.3.2') });
+  const b = await page(t, sample, shared, { script: loader, info: info('1.3.3') });
   for (const tab of [a, b]) {
     tab.key('KeyJ');
     tab.click(tab.action('Settings'));
-    assert.match(tab.get('section').textContent, /Available version unknown/);
+    assert.match(tab.get('section').textContent, /Available core unknown/);
     assert.match(tab.get('section').textContent, /Last successful check pending/);
     assert.equal(tab.requests.length, 0);
   }
@@ -252,17 +254,17 @@ test('loader and core show pending and available versions live in Settings acros
   c.click(c.action('Settings'));
   const update = '9.9.9';
   c.respond(c.requests[0], source.replaceAll(version, update));
-  for (const tab of [a, b, c]) {
+  for (const [tab, running] of [[a, '1.3.2'], [b, '1.3.3'], [c, 'unknown']]) {
     const text = tab.get('section').textContent;
-    assert.ok(text.includes('Active version ' + version));
-    assert.ok(text.includes('Available version ' + update + ' · Reload to use it'));
+    assert.ok(text.includes('Loader ' + running + ' · Active core ' + version));
+    assert.ok(text.includes('Available core ' + update + ' · Reload to use it'));
     assert.ok(text.includes('Last successful check ' + new Date(shared.data.get(prefix + 'status.v1').lastSuccess).toLocaleString()));
     assert.equal(tab.d.querySelectorAll(controls).length, 1);
   }
-  const next = await page(t, sample, shared, { script: loader });
+  const next = await page(t, sample, shared, { script: loader, info: info('1.3.3') });
   next.key('KeyJ');
   next.click(next.action('Settings'));
-  assert.ok(next.get('section').textContent.includes('Active version ' + update));
+  assert.ok(next.get('section').textContent.includes('Loader 1.3.3 · Active core ' + update));
   assert.doesNotMatch(next.get('section').textContent, /Reload to use it/);
   assert.equal(next.d.querySelectorAll(controls).length, 1);
   assert.equal(next.requests.length, 0);
@@ -319,7 +321,7 @@ test('keyboard navigation, display preferences, diagnostics and focus return', a
   h.key('KeyJ');
   assert.equal(h.get('dialog').open, true);
   h.click(h.action('Settings'));
-  assert.ok(h.get('section').textContent.includes('Shared core · Active version ' + version));
+  assert.ok(h.get('section').textContent.includes('Loader unknown · Active core ' + version));
   assert.match(h.get('section').textContent, /local loader to 1\.2\.0/);
   const setMode = mode => {
     const select = h.get('section select');
