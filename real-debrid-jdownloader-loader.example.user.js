@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader Loader
 // @namespace    local.real-debrid.jdownloader.loader
-// @version      1.3.3
+// @version      1.3.4
 // @updateURL    https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.example.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.example.user.js
 // @description  Loads the shared Real-Debrid/JDownloader script with private local configuration.
@@ -154,7 +154,9 @@
   }
 
   // Resolve main through the Contents API instead of the raw-content edge cache.
-  const SHARED_SCRIPT_URL = 'https://api.github.com/repos/gusthedev/real-debrid-jdownloader-userscript/contents/real-debrid-jdownloader.user.js?ref=main';
+  const CONTENTS = 'https://api.github.com/repos/gusthedev/real-debrid-jdownloader-userscript/contents/';
+  const SHARED_SCRIPT_URL = CONTENTS + 'real-debrid-jdownloader.user.js?ref=main';
+  const LOADER_VERSION_URL = CONTENTS + 'loader-version.txt?ref=main';
   const UPDATE_INTERVAL = 60 * 60 * 1000;
   const EMPTY_CACHE_RETRY_INTERVAL = 5 * 60 * 1000;
   const REQUEST_TIMEOUT = 15_000;
@@ -171,6 +173,37 @@
     return GM_getValue(STORAGE.status, null) || {};
   }
 
+  // The core gets one fixed, anonymous metadata lookup, never general GitHub access.
+  async function fetchLoaderVersion() {
+    if (!profile || !allowedProfile()) return null;
+    return new Promise(resolve => {
+      // Anonymous requests use fetch, which can ignore the native timeout in Chrome.
+      let request;
+      const finish = version => {
+        window.clearTimeout(timer);
+        resolve(version);
+      };
+      const fail = () => finish(null);
+      const timer = window.setTimeout(() => {
+        fail();
+        try { request?.abort?.(); } catch { /* The request may already have finished. */ }
+      }, REQUEST_TIMEOUT);
+      try {
+        request = GM_xmlhttpRequest({
+          method: 'GET', url: LOADER_VERSION_URL, anonymous: true, redirect: 'error', nocache: true,
+          headers: { Accept: 'application/vnd.github.raw+json', 'X-GitHub-Api-Version': '2022-11-28' },
+          onload({ status, responseText, finalUrl }) {
+            if (status !== 200 || (finalUrl && finalUrl !== LOADER_VERSION_URL) || !allowedProfile() ||
+                typeof responseText !== 'string' || responseText.length > 64 ||
+                !/^(?:0|[1-9]\d{0,14})(?:\.(?:0|[1-9]\d{0,14})){2}(?:\r?\n)?$/.test(responseText)) return fail();
+            finish(responseText.trim());
+          },
+          onerror: fail, onabort: fail, ontimeout: fail
+        });
+      } catch { fail(); }
+    });
+  }
+
   // Retire pre-1.3.2 data in place without touching the offline source or profile.
   for (const key of ['rdJdLoader.sharedCore.backup.v1', 'rdJdLoader.sharedCore.started.v1']) {
     if (GM_getValue(key) !== undefined) GM_deleteValue(key);
@@ -180,6 +213,7 @@
 
   globalThis.RD_JD_LOADER = Object.freeze({
     getStatus,
+    fetchLoaderVersion,
     isAllowed: () => Boolean(allowedProfile()),
     canSendToJD: () => Boolean(profile && allowedProfile()?.jdownloaderEndpoint === profile.jdownloaderEndpoint),
     onAccessChange(callback) { accessChanged = callback; },
