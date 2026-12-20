@@ -1,46 +1,53 @@
-# Real-Debrid OAuth + JDownloader Userscript
+# Real-Debrid local downloads and RDT-Client
 
-This repository contains the shared, endpoint-free core for a Tampermonkey userscript that adds Real-Debrid and JDownloader buttons beside supported host links. JDownloader success is shown only after its configured endpoint returns HTTP 2xx and the Flash interface reports `success`.
+**Download** is the default. It unlocks the link through Real-Debrid and downloads in the browser. **Send to RDT** queues the original host links on your RDT-Client server. A remote job never prevents a local download. Loader 1.4.0 and shared core 8.0.0 replace the JDownloader transport. The historical Tampermonkey names and repository paths stay the same so existing installations retain their private storage.
 
-## Downloading with shared core 7.7.9
+## Sending to RDT
 
-**Download** unlocks the link with Real-Debrid and opens it locally. **Send to JD** sends the original supported URL to JDownloader. Each destination tracks its own results. A JDownloader send never prevents a local download.
+Sign in to [RDT-Client 2.0.147 or newer](https://github.com/rogerfar/rdt-client/releases/tag/v2.0.147) in the same browser profile. Configure a supported provider in RDT. Use **Settings → Test connection** to check the protected version endpoint with the browser session. The test neither creates a job nor verifies a particular host or provider. If sign-in is required, open the configured base URL, sign in and test again. Browser cookie restrictions may prevent a cross-site session. Keep authentication enabled.
+
+- Each selected multipart archive on one host goes to `POST Api/Torrents/UploadDdlLinks` as one ordered job. Choose a single mirror. Selecting multiple hosts for the same archive deliberately creates separate jobs. Other files each get their own job because RDT treats different hosts within a job as alternatives. Verify names, missing parts and mirrors first. Only send a complete set if you want automatic extraction.
+- Keep the page open until RDT accepts the jobs. A successful response must contain a nonempty job ID. **Accepted** means queued. Check completion in RDT. A changed link, exclusion, failed request or uncertain result stops further submissions. Review History before continuing. RDT can reject a repeat even if browser history was cleared. Use the existing job in RDT to retry.
+- The script sets the category to `manual-ddl` and permits three file download retries. Map that category in the server's download folder before use. RDT manages extraction and can delete successfully extracted archive parts. Keep other extraction watchers away from that folder.
+- The script sends no page address or Real-Debrid OAuth credentials in the payload. RDT receives the selected host URLs including query strings and fragments. Treat its queue as private. If RDT's text parser would truncate a URL, use the local action for that link.
+
+## Download controls
 
 YouTube links stay free of download buttons and are excluded from **Page links** and batch actions. This covers `youtube.com`, `youtu.be`, `youtube-nocookie.com` and their subdomains.
 
 Open **Page links** with the link count at the bottom of a page, the Tampermonkey menu or Option/Alt + Shift + J. Option/Alt + Shift + S opens **Select links**. Escape closes the panel. Keyboard shortcuts ignore text fields.
 
-- **Quick actions** groups repeated URLs and shows persistent results alongside each link. Change **Batch destination** from the default **Local downloads** to **JDownloader** for the other service.
+- **Quick actions** groups repeated URLs and shows persistent results alongside each link. Change **Batch destination** from the default **Local downloads** to **RDT** for the other service.
 - **Multipart archives** appear by host and archive name. For example, if two mirrors each have five parts, choose **Download 5** on one host to request them in order, or **Select only** to review or edit the selection. Mirrored, incomplete and repeated sets start unchecked. If a new link makes a set ambiguous, automatic checks are removed and your explicit choices stay selected. The script recognizes numbered `.part01.rar`, ZIP/7z equivalents, optional trailing `.html`, and numbered volumes such as `.7z.001`. Missing or repeated part numbers disable the group shortcut. A gap beyond the highest visible part on any supported mirror cannot be inferred. Grouping depends on recognizable filenames and the supported-host list.
-- **Different folders, file IDs or subdomains** can mean separate archives with the same name. These parts stay grouped but start unchecked. Some hosts give every part its own path, so a valid set can also trigger the warning. Verify the parts before confirming a local download or JDownloader send. Query strings and fragments do not affect this check and are preserved when sent.
-- **Select links** starts with eligible visible links. Hidden links require explicit selection. Review and confirm the destination and count. JDownloader receives one request per batch. Only its verified response means **Accepted**. For an uncertain delivery, check JDownloader before deliberately resending.
+- **Different folders, file IDs or subdomains** can mean separate archives with the same name. These parts stay grouped but start unchecked. Some hosts give every part its own path, so a valid set can also trigger the warning. Verify the parts before confirming a local download or RDT send. Query strings and fragments do not affect this check and are preserved when sent.
+- **Select links** starts with eligible visible links. Hidden links require explicit selection. Review and confirm the destination and count. Check RDT before resending an uncertain job.
 - **Local batches** use one results tab. Keep it and the original page open. Confirm **Download 14** once to unlock and request all 14 files in order. If a source link changes or disappears, a reservation lapses, or another tab takes over, the queue stops before the next download. Recheck the list before resuming. Review **Page links** before continuing. Allow downloads if your browser asks. Check the browser’s Downloads list to verify saves. The script can only track requests.
 - **Resume** appears on the original page for interrupted groups. If you close the results tab or use **Stop remaining requests**, choose **Resume** beside the host to request just the unlocked files still waiting. This works for ordinary selections as well as complete archives. The links stay in memory until you leave the page and may expire. **Files** reopens available results without another unlock. Using **Download all locally** or choosing individual results in **Files** updates the remaining list and protects a completed source against repeats. A previously requested file can still be opened directly if the browser blocked it. Use **Reset** if you need a fresh link.
 - **History** shows recent actions on this page (up to 100 timestamped entries) and links still protected against duplicates, including after a reload. **Files** reopens available results held in page memory. **Retry** retries a rejected request.
-- **Settings** lets you choose full, compact or hidden controls for this hostname. Reopen hidden controls from the menu. Check the loader and core versions, host synchronization, local OAuth status and JDownloader connectivity here. The test sends an empty URL list.
+- **Settings** lets you choose full, compact or hidden controls for this hostname. Reopen hidden controls from the menu. Check the loader and core versions, host synchronization, local OAuth status and RDT connectivity here. The test reads only the server version.
 
 ### Downloading again
 
 - **Repeat an archive.** In **Quick actions**, choose **Local downloads** and find the host you want. If you already requested part 1 of 14, **Download 13** requests the remaining parts. **Download Again** requests all 14 in order, including part 1. Check the archive, host and count before confirming. This shortcut requires a complete visible sequence with no repeated numbers or active local requests.
-- **Reset one file.** Choose **Reset** in **History** for that file and destination, or beside a protected link in **Select links**. Confirm, then select the file again. Resetting a local download leaves the JDownloader result intact and vice versa.
+- **Reset one file.** Choose **Reset** in **History** for that file and destination, or beside a protected link in **Select links**. Confirm, then select the file again. Resetting a local download leaves the RDT result intact and vice versa.
 - **Start over on the page.** Choose **History → Clear History** to forget finished results for both destinations, including cached file links and temporary duplicate protection. Check any uncertain requests before retrying.
 
-Reset and Clear History keep active requests, downloaded files, settings and account connections intact. Neither starts a transfer or changes the JDownloader queue. Duplicate protection is shared for identical URLs across tabs using the same loader. Other tabs keep their own in-memory results. Unrelated URLs retain their protection.
+Reset and Clear History keep active requests, downloaded files, settings and account connections intact. Neither starts a transfer or changes the RDT queue. Duplicate protection is shared for identical URLs across tabs using the same loader. Other tabs keep their own in-memory results. Unrelated URLs retain their protection.
 
 ## Privacy model
 
-- The public core contains no personal JDownloader hostname, password, OAuth token, generated client secret, or account credential.
+- The public core contains no personal RDT hostname, password, OAuth token, generated client secret, or account credential.
 - The Real-Debrid client ID in the core is the public client ID that Real-Debrid documents for open-source apps.
 - Per-user OAuth credentials and tokens are generated during authorization and remain in Tampermonkey storage in the browser.
 - The loader stores the endpoint, authorized hostname and private exclusions under `rdJdLoader.profile.v1` in the existing script's Tampermonkey storage. Treat storage and backups as private. The public update URLs contain no settings.
 
 ## Upgrade an installed loader in place
 
-Do this once in **each browser profile** with a private 1.2.0 loader. Finish active batches first. Keep a private offline copy of the old source until you verify the upgrade. Never post it or export OAuth values for migration.
+Update the existing entry in **each browser profile** with Tampermonkey's update check. Never delete and reinstall the script. Finish active batches before reloading pages. The existing Real-Debrid pairing, display preferences, local download history and private domain exclusions stay in place. Old remote history cannot mark RDT jobs as accepted. The previous server address never authorizes a new destination.
 
-1. Open the existing script in the Tampermonkey dashboard. Note its exact `@name`, `@namespace`, full JDownloader address, matching `@connect` hostname and `excludedDomains`. Check any custom `@exclude` lines too.
-2. In the script's own settings, preserve private match patterns as user excludes. Add only the previously authorized JDownloader hostname to its user domain whitelist, or approve **only that host** when Tampermonkey asks during **Test connection**. Never allow all domains. If changing hosts later, remove the old permission.
-3. Replace the code **in the same editor** with the matching file below and save. Keep the same entry enabled. Deleting it or creating a second entry can lose access to your OAuth session, history and settings. For any other identity, keep the old script until there is a matching update channel.
+1. If core 8 arrives ahead of the new loader, local downloads remain available. Update the loader to enable RDT. A new loader running the cached 7.x core blocks the retired transport. Choose **Check for shared-core updates now** and reload when online.
+2. When upgrading a private, manually edited loader, keep an offline copy and preserve custom match exclusions in Tampermonkey's user excludes. Copy private excluded domains into the configuration prompt. Remove the retired server permission if no longer needed. Never allow all domains.
+3. If a manual update is needed, replace the source in the **same editor** with the matching file below. Check the name and namespace first. Do not add a second script.
 
 | Existing name | Namespace | Source to copy |
 | --- | --- | --- |
@@ -48,23 +55,23 @@ Do this once in **each browser profile** with a private 1.2.0 loader. Finish act
 | Real-Debrid OAuth + JDownloader Loader | `local.real-debrid.jdownloader.loader` | [Original example identity](real-debrid-jdownloader-loader.example.user.js) |
 
 4. Enable **Check for updates** for this script. Clear any old disabled URL override or use the exact raw URL from the matching file's `@downloadURL`.
-5. On a trusted, non-excluded page, reload and choose **Configure JDownloader and exclusions** in Tampermonkey. Enter the full HTTP(S) endpoint including its add path, then comma-separated domains without wildcards. Prefer HTTPS. Credentials, query strings and fragments are rejected. Check the exact address before confirming. Cancelling leaves the previous profile intact.
-6. Reload existing tabs. Check **Settings** for the existing account and active core, then **Test connection** with an empty link list. There is no need to reconnect a working account. If access is denied, recheck the per-script domain permission. To revert manually, restore the original source in this same entry and disable native updates until ready to retry.
+5. On a trusted, non-excluded page, choose **Configure RDT and exclusions** in Tampermonkey or **Configure RDT** in Settings. Enter the base URL including any subfolder, without an API route, credentials, query or fragment. Use HTTPS. Blank means local only. Review the prefilled exclusions and confirm the exact server. Cancel to leave the saved profile unchanged.
+6. Reload, check the loader and core versions in Settings, then **Test connection**. Approve only the configured RDT hostname in Tampermonkey. No Real-Debrid reconnection is required.
 
-Public exclusions remain in the metadata. Private domain exclusions also cover subdomains and stop the loader before it starts the core or checks GitHub. Use Tampermonkey user excludes to prevent injection itself or to retain path-specific rules. A missing or invalid profile leaves only the configuration menu available. The loader checks the saved destination again before dispatch and asks Tampermonkey to reject JDownloader redirects. Use a current Tampermonkey release and configure the final URL directly.
+Public exclusions remain in the metadata. Private domain exclusions also cover subdomains and stop the loader before it starts the core or checks GitHub. Use Tampermonkey user excludes to prevent injection itself or to retain path-specific rules. A missing or invalid profile leaves only the configuration menu available. The loader checks the saved destination again before dispatch and asks Tampermonkey to reject RDT redirects. Use a current Tampermonkey release and configure the final URL directly.
 
 ## New installation
 
-Install the [standard loader](https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js) once. Configure it as in steps 4–6, authorize just your JDownloader hostname and choose **Connect or reconnect Real-Debrid (OAuth)** after reloading. Do not install the core or the compatibility loader alongside it.
+Install the [standard loader](https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js) once. Configure it as in steps 4–6, authorize just your RDT hostname and choose **Connect or reconnect Real-Debrid (OAuth)** after reloading. Do not install the core or the compatibility loader alongside it.
 
 ## Changes in open tabs
 
 After Tampermonkey updates the existing script and the shared core is cached, reload older tabs once to run **loader 1.3.4 and core 7.7.9** together. The loader guards API requests even with a cached older core. The core also guards browser downloads, pending actions and controls. Both loader identities keep their existing settings and OAuth sessions.
 
 - Adding an exclusion hides the controls and stops new requests on the domain and its subdomains as soon as the change is visible to that tab. A missing or invalid profile also blocks requests. The loader checks storage before starting the core and before sending requests. It rechecks on settings notifications, page restoration, focus and return to a visible tab. There is no polling.
-- Downloads already handed to the browser or JDownloader continue. An outstanding token refresh can save rotated credentials. An update already in flight can populate the shared cache without starting the core on an excluded page. Excluding a page cannot retract links already revealed.
+- Downloads already handed to the browser or RDT continue. An outstanding token refresh can save rotated credentials. An update already in flight can populate the shared cache without starting the core on an excluded page. Excluding a page cannot retract links already revealed.
 - Removing an exclusion restores controls on a previously running tab. Review remaining parts and resume them yourself. A tab that started excluded or unconfigured needs a reload. If startup was interrupted before a core was cached, reload once the page is allowed.
-- Changing the authorized JDownloader address leaves local downloads available. Reload existing tabs before sending to the new address. Pending sends never switch destinations.
+- Changing the authorized RDT address leaves local downloads available. Reload existing tabs before sending to the new address. Pending sends never switch destinations.
 
 Settings propagate through Tampermonkey within one installation. A suspended tab checks the latest saved state when it returns. It cannot detect an exclusion that was both added and removed while it missed all notifications.
 
@@ -72,7 +79,7 @@ Settings propagate through Tampermonkey within one installation. A suspended tab
 
 Tampermonkey checks the loader's `@updateURL` and downloads higher versions from its matching `@downloadURL` on `main`, on Tampermonkey's schedule. Check for script updates in the dashboard to request an earlier check. A merge alone does not force running tabs to reload. Loader updates replace source edits, so keep private values in the configuration menu.
 
-After the first successful download, the loader starts the cached core immediately, even when GitHub is offline. Pairing, unlocking links and sending to JDownloader still require access to their respective services. The first eligible page load after **one hour** checks `main` through GitHub's Contents API. Without a cached core, the retry interval is five minutes. Idle tabs never poll. **Check for shared-core updates now** bypasses the interval and revalidates the stored ETag. The repository is a trusted source of executable code. Review changes and protect the GitHub account with strong authentication.
+After the first successful download, the loader starts the cached core immediately, even when GitHub is offline. Pairing, unlocking links and sending to RDT still require access to their respective services. The first eligible page load after **one hour** checks `main` through GitHub's Contents API. Without a cached core, the retry interval is five minutes. Idle tabs never poll. **Check for shared-core updates now** bypasses the interval and revalidates the stored ETag. The repository is a trusted source of executable code. Review changes and protect the GitHub account with strong authentication.
 
 - Tabs in one installation share a short reservation and recheck it after 100 ms before requesting an update. The reservation expires after 20 seconds if a tab disappears. Coordination is best effort because Tampermonkey storage can propagate late. Separate browsers and profiles check independently.
 - Press **Option/Alt + Shift + J** and open **Settings** to see the loader and active core running in this tab. The loader version comes from Tampermonkey and shows as **unknown** if unavailable. **Available core** shows the version cached for the next page load. Only a validated download or a 304 with a usable cache advances the last successful check time. A new version never replaces a running tab's controls or interrupts its downloads.
@@ -95,7 +102,7 @@ Tampermonkey stores the supported-host cache and the Real-Debrid OAuth client ID
 
 Core 7.3.0 stores host domains, their accepted timestamp, and non-secret request-ordering stamps together in `rdSupportedHostsStateV1`. Existing `rdHosts` / `rdHostsUpdated` values provide the initial fallback until the first request publishes this record. They are retained for compatibility but are no longer updated or authoritative once the new record exists. An older tab writing those legacy keys cannot overwrite the upgraded cache. Host synchronization does not read, write, or broadcast OAuth credentials or private loader configuration.
 
-The status command reports only whether the OAuth fields exist and when the access token expires. It never displays their values. Its JDownloader check submits the normal form fields with an empty `urls` value, so it does not add a download; it accepts either documented Flash-interface result as proof that the interface itself is reachable.
+The status command reports only whether the OAuth fields exist and when the access token expires. It never displays their values. The loader allows only GET on `Api/Settings/Version` and POST on `Api/Torrents/UploadDdlLinks` under the authorized RDT base URL. RDT uses browser session cookies. No server password is stored in the userscript.
 
 ## Connect Real-Debrid from the Tampermonkey menu
 

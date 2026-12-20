@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      7.7.9
-// @description  Adds Real-Debrid OAuth and verified JDownloader controls beside supported host links using loader-provided configuration.
+// @version      8.0.0
+// @description  Adds Real-Debrid OAuth and verified RDT controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
 // @exclude      *://*.mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '7.7.9';
+  const CORE_VERSION = '8.0.0';
   const loader = globalThis.RD_JD_LOADER;
   // Tampermonkey runs the loader, which evaluates this core in the same scope.
   const scriptInfo = () => typeof GM_info !== 'undefined' && GM_info?.script;
@@ -37,7 +37,7 @@
   const HOST_CACHE_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
   const TOKEN_EXPIRY_MARGIN = 60 * 1000;
   const REQUEST_TIMEOUT = 20_000;
-  const JDOWNLOADER_STATUS_TIMEOUT = 8_000;
+  const RDT_STATUS_TIMEOUT = 8_000;
 
   function normalizeHostname(hostname) {
     return String(hostname || '').toLowerCase().replace(/^\.+|\.+$/g, '');
@@ -48,18 +48,12 @@
   }
 
   const loaderConfig = globalThis.RD_JD_CONFIG;
-  let endpoint;
-  try {
-    if (!loaderConfig) throw new Error('Install this script through its configured loader.');
-    endpoint = new URL(loaderConfig.jdownloaderEndpoint);
-    if (endpoint.protocol !== 'https:' && endpoint.protocol !== 'http:') {
-      throw new Error('JDownloader endpoint must use HTTP or HTTPS.');
-    }
-    endpoint.hash = '';
-  } catch (error) {
-    console.error('[RD + JD] Invalid loader configuration.', error);
-    return;
-  }
+  if (!loaderConfig) return;
+  // A new core can arrive before the native loader update. Never reuse a legacy URL.
+  const rdtBase = loaderConfig.rdtBase || '';
+  const canUseRDT = () => Boolean(rdtBase && loader?.canSendToRDT?.() !== false);
+  const setupHint = !loader?.configure ? 'Update the loader to 1.4.0 or later for RDT.' :
+    rdtBase ? 'RDT settings changed. Reload this tab.' : 'Configure RDT in Settings to enable remote downloads.';
 
   const STORAGE = Object.freeze({
     loaderRelease: 'rdJd.loaderRelease.v1',
@@ -218,58 +212,47 @@
     return null;
   }
 
-  function requestJDownloader(urls, { allowEmpty = false, source = 'Tampermonkey', timeout = REQUEST_TIMEOUT } = {}) {
-    // Callers have already validated, deduplicated and reserved these absolute URLs.
-    if (!urls.length && !allowEmpty) {
-      return Promise.reject(new RequestError('No valid download links were provided to JDownloader.'));
-    }
-    const data = new URLSearchParams({ source, urls: urls.join('\r\n') }).toString();
-
+  // Use the RDT browser session. Never send an RD token or display a server error body.
+  function requestRDT(urls) {
+    const probe = urls === undefined;
+    const url = rdtBase + (probe ? 'Api/Settings/Version' : 'Api/Torrents/UploadDdlLinks');
     return new Promise((resolve, reject) => {
+      const fail = (message, rejected = false) => reject(new RequestError(message, 0, rejected ? 'rejected' : null));
+      if (!canUseRDT()) return fail(setupHint, true);
       GM_xmlhttpRequest({
-        method: 'POST',
-        url: endpoint.href,
-        headers: {
-          Accept: 'text/plain, */*',
-          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'
+        method: probe ? 'GET' : 'POST', url, redirect: 'error', nocache: true,
+        headers: probe ? { Accept: 'application/json' } : { Accept: 'application/json', 'Content-Type': 'application/json' },
+        ...(probe ? {} : { data: JSON.stringify({
+          links: urls.join('\r\n'), torrent: { category: 'manual-ddl', downloadRetryAttempts: 3 }
+        }) }),
+        timeout: probe ? RDT_STATUS_TIMEOUT : REQUEST_TIMEOUT,
+        onload(response) {
+          if (response.finalUrl && response.finalUrl !== url) return fail('RDT redirected the request. Check the base URL.');
+          const { status, responseText } = response;
+          if ([401, 402, 403].includes(status)) return fail('Sign in to RDT in this browser, then test the connection.', true);
+          if (status !== 200) {
+            // RDT can return HTTP 400 even after creating a job. Only known pre-insert errors are safe to retry.
+            if (status === 400 && responseText === 'These links were already added') return fail('Already in RDT. Check its queue.');
+            return fail('RDT returned HTTP ' + status + '.', [404, 405, 415].includes(status));
+          }
+          let body;
+          try { body = JSON.parse(responseText); } catch { /* A login page cannot confirm delivery. */ }
+          if (probe) {
+            const v = body?.version;
+            if (typeof v !== 'string' || !/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(v)) return fail('Unexpected RDT version response.');
+            const [major, minor, patch] = v.split('.').map(Number);
+            if (major < 2 || (major === 2 && !minor && patch < 147)) return fail('Direct links require RDT 2.0.147 or later.');
+            return resolve(v);
+          }
+          const id = body?.torrentId;
+          if (typeof id !== 'string' || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id) || !/[1-9a-f]/i.test(id)) {
+            return fail('RDT did not confirm a job ID.');
+          }
+          resolve(id);
         },
-        data,
-        timeout,
-        onload: response => {
-          const finalUrl = String(response.finalUrl || endpoint.href);
-          let stayedOnEndpoint = false;
-          try {
-            stayedOnEndpoint = new URL(finalUrl).origin === endpoint.origin;
-          } catch {
-            // An invalid final URL cannot be trusted as an accepted request.
-          }
-          if (!stayedOnEndpoint) {
-            reject(new RequestError('The JDownloader request was redirected away from the configured endpoint. Check its authentication or proxy configuration.'));
-            return;
-          }
-
-          if (response.status >= 200 && response.status < 300) {
-            const interfaceResult = String(response.responseText || '').trim().toLowerCase();
-            if (interfaceResult !== 'success' && interfaceResult !== 'failed') {
-              reject(new RequestError('The endpoint returned an unexpected response instead of JDownloader\'s success/failed result.', response.status));
-              return;
-            }
-            if (!allowEmpty && interfaceResult !== 'success') {
-              reject(new RequestError('JDownloader received the request but did not accept the download links.', response.status, 'rejected'));
-              return;
-            }
-            resolve({ status: response.status, interfaceResult });
-            return;
-          }
-          const status = response.status ? `HTTP ${response.status}` : 'an unknown HTTP error';
-          const detail = String(response.statusText || '').trim();
-          reject(new RequestError(`The JDownloader endpoint returned ${status}${detail ? ` (${detail})` : ''}.`, response.status));
-        },
-        onerror: () => reject(new RequestError(
-          'The JDownloader request failed. Confirm that the endpoint is online and its hostname is allowed by the loader\'s @connect setting.'
-        )),
-        ontimeout: () => reject(new RequestError('The JDownloader endpoint did not respond in time.')),
-        onabort: () => reject(new RequestError('The JDownloader request was cancelled.'))
+        onerror: () => fail('Cannot reach RDT. Check the server and Tampermonkey host permission.'),
+        ontimeout: () => fail('RDT did not respond in time.'),
+        onabort: () => fail('RDT request cancelled.')
       });
     });
   }
@@ -628,7 +611,7 @@
         });
       }
     } catch {
-      console.warn('[RD + JD] Could not disable the previous access token remotely. Local OAuth credentials were cleared.');
+      console.warn('[RD + RDT] Could not disable the previous access token remotely. Local OAuth credentials were cleared.');
     }
   }
 
@@ -713,7 +696,7 @@
         if (remote) syncSupportedHosts(newValue);
       });
     } else {
-      console.warn('[RD + JD] Add @grant GM_addValueChangeListener to your local loader and reload open pages to enable live supported-host synchronization.');
+      console.warn('[RD + RDT] Add @grant GM_addValueChangeListener to your local loader and reload open pages to enable live supported-host synchronization.');
     }
   }
 
@@ -746,7 +729,7 @@
       if (compareHostStamps(request.generation, syncSupportedHosts().requested) !== 0) return false;
       // A manual refresh must report the API failure even when cached hosts remain usable.
       if (forceRefresh || !supportedDomains.size) throw error;
-      console.warn('[RD + JD] Could not refresh supported hosts; using the cached list.', error);
+      console.warn('[RD + RDT] Could not refresh supported hosts; using the cached list.', error);
       return true;
     } finally {
       // An older request must not release a newer in-flight discovery.
@@ -810,28 +793,20 @@
     return `${state} (${hosts.length} hosts; updated ${new Date(lastUpdated).toLocaleString()}, ${formatDuration(age)} ago)`;
   }
 
-  function checkEndpoint() {
-    return requestJDownloader([], {
-      allowEmpty: true, source: 'Tampermonkey status check', timeout: JDOWNLOADER_STATUS_TIMEOUT
-    });
-  }
-
   async function showConnectionStatus() {
     const access = accessGeneration;
-    if (loader?.canSendToJD?.() === false) return notify('JDownloader settings changed. Reload before testing.');
+    if (!canUseRDT()) return notify(setupHint);
     const lines = [
-      `Real-Debrid OAuth: ${describeOAuthStatus()}`,
-      `Supported-host cache: ${describeHostCache()}`,
-      `JDownloader endpoint hostname: ${endpoint.host}`
+      'Real-Debrid OAuth: ' + describeOAuthStatus(),
+      'Supported-host cache: ' + describeHostCache()
     ];
     try {
-      const response = await checkEndpoint();
-      lines.push(`JDownloader check: interface reachable (HTTP ${response.status}; ${response.interfaceResult})`);
+      lines.push('RDT connected · ' + await requestRDT());
     } catch (error) {
-      lines.push(`JDownloader check: failed — ${error.message}`);
+      lines.push('RDT check failed · ' + error.message);
     }
     lines.push('Core ' + CORE_VERSION + ' · Live host sync ' + (typeof GM_addValueChangeListener === 'function' ? 'enabled' : 'unavailable'));
-    if (pageAllowed(access) && loader?.canSendToJD?.() !== false) window.alert(lines.join('\n'));
+    if (pageAllowed(access) && canUseRDT()) window.alert(lines.join('\n'));
   }
 
   const LEDGER_KEY = 'rdJd.recent.v1';
@@ -896,10 +871,10 @@
   function groupFor(url) {
     let group = groups.get(url);
     if (!group) {
-      group = { url, pairs: new Set(), rd: '', jd: '', key: '', pending: false };
+      group = { url, pairs: new Set(), rd: '', rdt: '', key: '', pending: false };
       groups.set(url, group);
       if (canShare) {
-        group.ready = Promise.all([fingerprint(url), fingerprint('local:' + url)]).then(([key, localKey]) => {
+        group.ready = Promise.all([fingerprint('rdt:' + url), fingerprint('local:' + url)]).then(([key, localKey]) => {
           group.key = key;
           group.localKey = localKey;
           if (recent.has(key) || recent.has(localKey)) {
@@ -912,9 +887,9 @@
     return group;
   }
 
-  function jdState(group) {
+  function rdtState(group) {
     if (group.pending) return 'sending';
-    return recent.get(group.key)?.state || group.jd;
+    return recent.get(group.key)?.state || group.rdt;
   }
 
   function syncRecent(prune = false, force = false) {
@@ -977,7 +952,7 @@
 
   function releaseGroup(group) {
     if (!group.pairs.size && !group.pending && group.rd !== 'unlocking' &&
-        !activity.has('JD' + group.url) && !activity.has('RD' + group.url)) {
+        !activity.has('RDT' + group.url) && !activity.has('RD' + group.url)) {
       groups.delete(group.url);
     }
   }
@@ -1013,66 +988,74 @@
   }
 
   function readyToSend(group) {
-    return !['sending', 'accepted', 'unknown'].includes(jdState(group));
+    return !['sending', 'accepted', 'unknown'].includes(rdtState(group));
   }
 
   async function sendGroups(batch, { single = null, retry = false, hidden = new Set() } = {}) {
     const access = accessGeneration;
-    const canSend = () => pageAllowed(access) && loader?.canSendToJD?.() !== false;
-    if (!canSend()) return notify('JDownloader settings changed. Reload before sending.');
+    const canSend = () => pageAllowed(access) && canUseRDT();
+    if (!canSend()) return notify(setupHint);
     const matches = matchSource(single, hidden);
-    if (!batch.length || batch.some(g => !matches(g) || jdState(g) === 'sending')) {
+    if (!batch.length || batch.some(g => !matches(g) || rdtState(g) === 'sending')) {
       notify('Links changed or are already being sent. Review the selection.');
       return;
     }
-    const prior = jdState(batch[0]);
+    const prior = rdtState(batch[0]);
     const resend = single && ['unknown', 'accepted'].includes(prior);
     const reviewed = resend ? recent : null;
     if (resend && !window.confirm(prior === 'unknown'
-        ? 'Delivery is uncertain. Check JDownloader first. Send again anyway?'
-        : 'JDownloader already accepted this link. Send it again?')) return;
-    if (!resend && batch.some(group => !readyToSend(group) || (retry && jdState(group) !== 'failed'))) return;
+        ? 'Delivery is uncertain. Check RDT first. Send again anyway?'
+        : 'RDT already accepted this link. Send it again?')) return;
+    if (!resend && batch.some(group => !readyToSend(group) || (retry && rdtState(group) !== 'failed'))) return;
 
-    const claim = {};
-    let submitted = false;
+    // RDT interprets other hosts in a job as mirrors. Keep each release and
+    // host separate. Its text parser also strips quotes and trailing punctuation.
+    if (batch.some(g => /['"]|[.,)\];]$/.test(g.url))) {
+      return notify('RDT would change a selected URL. Use local download for that link.', undefined, true);
+    }
+    const jobs = organizeLinks(batch).flatMap(b => b.key ? [b.links] : b.links.map(g => [g]));
     for (const group of batch) {
       group.pending = true;
       updateGroup(group, false);
     }
     refreshPanel();
+    let accepted = 0;
     try {
-      if (canShare && !await reserve(batch, false, claim, reviewed)) {
-        notify('Another tab has handled a selected link. Review its status.');
-        return;
+      for (const job of jobs) {
+        const claim = {};
+        let result = 'release';
+        try {
+          if (!canSend()) return notify(setupHint);
+          if (canShare && !await reserve(job, false, claim, reviewed)) {
+            return notify('Another tab has handled a selected link. Review its status.');
+          }
+          if (!canSend()) return notify(setupHint);
+          if (job.some(group => !matches(group))) return notify('A selected link changed. Review the current page links.');
+          result = 'unknown';
+          try {
+            await requestRDT(job.map(group => group.url));
+            result = 'accepted';
+            accepted += job.length;
+          } catch (error) {
+            if (error.apiCode === 'rejected') result = 'failed';
+            const advice = result === 'failed' ? ' Retry after correcting the problem.' : ' Check RDT before resending.';
+            const progress = jobs.length > 1 ? accepted + ' of ' + batch.length + ' links accepted. Batch stopped. ' : '';
+            return notify(progress + error.message + advice, undefined, true);
+          }
+        } finally {
+          if (result !== 'release') {
+            for (const group of job) {
+              group.rdt = result;
+              record(group, 'RDT');
+            }
+          }
+          finishClaim(claim, result);
+        }
       }
-      if (batch.some(group => !matches(group))) {
-        notify('A selected link changed. Review the current page links.');
-        return;
-      }
-      if (!canSend()) return notify('JDownloader settings changed. Reload before sending.');
-      submitted = true;
-      let result;
-      try {
-        const response = await requestJDownloader(batch.map(group => group.url));
-        result = 'accepted';
-        notify(batch.length + ' unique supported link' + (batch.length === 1 ? ' was' : 's were') +
-          ' accepted by JDownloader (HTTP ' + response.status + '; ' + response.interfaceResult + ').',
-          'JDownloader accepted ' + batch.length + (batch.length === 1 ? ' link.' : ' links.'));
-      } catch (error) {
-        result = error.apiCode === 'rejected' ? 'failed' : 'unknown';
-        notify('The links could not be sent to JDownloader.\n\n' + error.message,
-          result === 'failed' ? 'JDownloader rejected the request. Retry when ready.' :
-            'Delivery unknown. Check JDownloader before resending.', true);
-      }
-      for (const group of batch) {
-        group.jd = result;
-        record(group, 'JD');
-      }
-      finishClaim(claim, result);
+      notify('RDT accepted ' + accepted + (accepted === 1 ? ' link.' : ' links.'));
     } catch {
-      notify(submitted ? 'Check JDownloader before resending.' : 'Could not reserve links. Please retry.', undefined, true);
+      notify('Batch stopped. Review History and RDT before retrying.', undefined, true);
     } finally {
-      if (!submitted) finishClaim(claim, 'release');
       for (const group of batch) {
         group.pending = false;
         updateGroup(group, false);
@@ -1082,7 +1065,7 @@
     }
   }
 
-  async function sendPageLinksToJDownloader() {
+  async function sendPageLinksToRDT() {
     const access = accessGeneration;
     try {
       const ready = await loadSupportedHosts();
@@ -1103,7 +1086,7 @@
     const links = pageLinks(false).filter(readyToSend);
     if (!links.length) return notify('No unique Real-Debrid-supported links were found on this page.');
     const caution = pathCaution(organizeLinks(links));
-    if (window.confirm(caution + 'Send ' + links.length + ' unique supported links to JDownloader?')) await sendGroups(links);
+    if (window.confirm(caution + 'Send ' + links.length + ' unique supported links to RDT?')) await sendGroups(links);
   }
 
   function downloadFiles(response) {
@@ -1551,16 +1534,16 @@
     failed: ['Retry RD', 'Retry Real-Debrid unlock'],
     files: ['Files', 'Reopen unlocked files']
   };
-  const jdLabels = {
-    sending: ['Sending…', 'Sending to JDownloader'],
-    accepted: ['✓ Accepted', 'Accepted by JDownloader. Send again'],
-    failed: ['Retry JD', 'Retry rejected JDownloader request'],
-    unknown: ['Check JD', 'Delivery unknown. Check JDownloader before resending']
+  const rdtLabels = {
+    sending: ['Sending…', 'Sending to RDT'],
+    accepted: ['✓ Accepted', 'Accepted by RDT. Send again'],
+    failed: ['Retry RDT', 'Retry rejected RDT request'],
+    unknown: ['Check RDT', 'Delivery unknown. Check RDT before resending']
   };
 
   const glyphs = {
     RD: 'M12 3v12m-5-5 5 5 5-5M4 16v2a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-2',
-    JD: 'M4 4h16v12H4zM8 20h8m-4-4v4M12 7v6m-3-3 3 3 3-3',
+    RDT: 'M4 4h16v12H4zM8 20h8m-4-4v4M12 7v6m-3-3 3 3 3-3',
     audio: 'M9 17V5l11-2v12M9 17a3 3 0 1 1-3-3h3m11 1a3 3 0 1 1-3-3h3M9 9l11-2',
     file: 'M5 3h10l4 4v14H5zM14 3v6h5M8 13h8m-8 4h6',
     archive: 'M6 3h9l4 4v14H5V3h1m5 0v3m0 3v2m0 3v3h2v-3h-2',
@@ -1584,9 +1567,9 @@
 
   function labelButton(button, action, group, compact) {
     const rd = action === 'RD';
-    const state = rd ? (group.files && group.rd !== 'unlocking' ? 'files' : localState(group)) : jdState(group);
-    const [text, label] = (rd ? rdLabels : jdLabels)[state] ||
-      [compact ? action : rd ? 'Download' : 'Send to JD', rd ? 'Download locally with Real-Debrid' : 'Send to JDownloader'];
+    const state = rd ? (group.files && group.rd !== 'unlocking' ? 'files' : localState(group)) : rdtState(group);
+    const [text, label] = (rd ? rdLabels : rdtLabels)[state] ||
+      [compact ? action : rd ? 'Download' : 'Send to RDT', rd ? 'Download locally with Real-Debrid' : 'Send to RDT'];
     if (button.textContent === text && button.dataset.status === state) return;
     button.textContent = text;
     if (panel && !compact && !text.startsWith('✓')) {
@@ -1603,7 +1586,8 @@
   function renderPair(pair) {
     pair.container.hidden = suspended || display === 'hidden';
     labelButton(pair.rd, 'RD', pair.group, display === 'compact');
-    labelButton(pair.jd, 'JD', pair.group, display === 'compact');
+    pair.rdt.hidden = !rdtBase;
+    if (rdtBase) labelButton(pair.rdt, 'RDT', pair.group, display === 'compact');
   }
 
   function updateGroup(group, refresh = true) {
@@ -1640,7 +1624,7 @@
     const url = currentTarget(link);
     const existing = injectedControls.get(link);
     if (existing && existing.group.url === url && existing.container.children[0] === existing.rd &&
-        existing.container.children[1] === existing.jd) {
+        existing.container.children[1] === existing.rdt) {
       if (link.nextSibling !== existing.container) link.after(existing.container);
       return;
     }
@@ -1658,12 +1642,12 @@
     const group = groupFor(url);
     const pair = { container, link, group };
     pair.rd = actionButton(pair);
-    pair.jd = actionButton(pair);
+    pair.rdt = actionButton(pair);
     group.pairs.add(pair);
     injectedControls.set(link, pair);
     owners.set(container, pair);
     renderPair(pair);
-    container.append(pair.rd, pair.jd);
+    container.append(pair.rd, pair.rdt);
     link.after(container);
   }
 
@@ -2032,7 +2016,7 @@
   function preferences(body) {
     const site = element('label', 'row');
     const select = element('select');
-    for (const [value, label] of [['full', 'Full labels'], ['compact', 'Compact RD / JD'], ['hidden', 'Hide on page']]) {
+    for (const [value, label] of [['full', 'Full labels'], ['compact', 'Compact RD / RDT'], ['hidden', 'Hide on page']]) {
       const option = element('option', '', label);
       option.value = value;
       select.append(option);
@@ -2055,17 +2039,18 @@
     focusKeys.set(panel.connect, 'connect');
     focusKeys.set(select, 'display');
     row('Real-Debrid', describeOAuthStatus(), panel.connect);
-    row('JDownloader', panel.jdReport || 'Not tested this visit', command('Test connection', async () => {
-      if (panel.testing) return;
-      if (loader?.canSendToJD?.() === false) return notify('JDownloader settings changed. Reload before testing.');
+    if (loader?.configure) row('Remote destination', rdtBase ? 'RDT-Client · manual-ddl' : 'Local downloads only',
+      command('Configure RDT', loader.configure));
+    if (!canUseRDT()) row('RDT', setupHint);
+    else row('RDT', panel.rdtReport || 'Not tested this visit', command('Test connection', async () => {
+      if (panel.testing || !canUseRDT()) return;
       panel.testing = true;
-      panel.jdReport = 'Checking…';
+      panel.rdtReport = 'Checking…';
       refreshPanel();
       try {
-        await checkEndpoint();
-        panel.jdReport = 'Interface reachable · ' + new Date().toLocaleTimeString();
-      } catch {
-        panel.jdReport = 'Check failed. Verify the server and loader settings.';
+        panel.rdtReport = 'Connected · ' + await requestRDT() + ' · ' + new Date().toLocaleTimeString();
+      } catch (error) {
+        panel.rdtReport = error.message;
       } finally {
         panel.testing = false;
         refreshPanel();
@@ -2101,9 +2086,9 @@
   }
 
   function historyEntry(group, local) {
-    const action = local ? 'RD' : 'JD';
+    const action = local ? 'RD' : 'RDT';
     const key = claimKey(group, local);
-    const result = local ? localState(group) : jdState(group);
+    const result = local ? localState(group) : rdtState(group);
     return { group, action, key, result, time: activity.get(action + group.url)?.time,
       busy: result === 'unlocking' || result === 'sending', shared: recent.get(key) };
   }
@@ -2139,7 +2124,7 @@
         group.files = null;
         group.identity = undefined;
         group.rd = '';
-      } else group.jd = '';
+      } else group.rdt = '';
       if (panel.local === (action === 'RD')) {
         panel.chosen.delete(group.url);
         panel.hidden.delete(group.url);
@@ -2153,7 +2138,7 @@
   }
 
   function resetLabel({ group, action }) {
-    return 'Reset ' + (action === 'RD' ? 'local download' : 'JDownloader') +
+    return 'Reset ' + (action === 'RD' ? 'local download' : 'RDT') +
       ' for ' + describeLink(group) + ' on ' + new URL(group.url).hostname;
   }
 
@@ -2177,20 +2162,20 @@
     const bar = element('div', 'bar');
     const clear = command('Clear History', () => resetHistory(finished, true));
     clear.disabled = !finished.length;
-    bar.append(element('span', 'sub', 'This page · Local downloads and JDownloader'), clear);
+    bar.append(element('span', 'sub', 'This page · Local downloads and RDT'), clear);
     body.append(bar);
     if (!entries.length) body.append(element('p', 'blank', 'No activity on this page yet.'));
     for (const entry of entries) {
       const { group, action, result, time, busy } = entry;
       const row = element('div', 'row');
-      const label = action === 'JD' ? 'JDownloader' : 'Real-Debrid';
+      const label = action === 'RDT' ? 'RDT' : 'Real-Debrid';
       const url = new URL(group.url);
       const name = describeLink(group, url);
       const when = time ? new Date(time).toLocaleTimeString() + ' · ' : '';
       row.append(metadata(name, when + url.hostname + ' · ' + label + ' · ' +
         (result === 'unknown' ? 'delivery unknown' : result)));
       if (!busy && findPair(group)) {
-        if (action === 'JD' && result === 'failed' && readyToSend(group)) {
+        if (action === 'RDT' && result === 'failed' && readyToSend(group)) {
           row.append(command('Retry', () => sendGroups([group], { retry: true, hidden: new Set([group.url]) })));
         }
         if (action === 'RD' && (group.files || result === 'failed')) {
@@ -2205,7 +2190,7 @@
   function runFromPanel(group, action) {
     const pair = findPair(group);
     if (!pair) return notify('This link changed. Review the page links again.');
-    if (action === 'JD') void sendGroups([group], { single: pair });
+    if (action === 'RDT') void sendGroups([group], { single: pair });
     else void downloadLocally([group], { single: pair });
   }
 
@@ -2333,7 +2318,7 @@
         const verb = resume ? 'Resume ' : local ? 'Download ' : 'Send ';
         const send = command(batch.length ? verb + batch.length : 'Skipped', () => {
           if (!window.confirm(pathCaution([bundle]) + verb + batch.length + ' visible, available links from ' + host +
-            (name ? ' for ' + name : '') + (local ? ' locally via Real-Debrid?' : ' to JDownloader?'))) return;
+            (name ? ' for ' + name : '') + (local ? ' locally via Real-Debrid?' : ' to RDT?'))) return;
           if (local) void downloadLocally(batch, { resume });
           else void sendGroups(batch);
         }, 'primary');
@@ -2401,7 +2386,7 @@
       panel.submit.disabled = !selected.size;
       panel.submit.textContent = panel.local
         ? selected.size ? 'Download ' + selected.size + ' locally' : 'Download selected'
-        : selected.size ? 'Send ' + selected.size + ' to JDownloader' : 'Send selected';
+        : selected.size ? 'Send ' + selected.size + ' to RDT' : 'Send selected';
       panel.batch = [...selected];
       panel.hint.textContent = panel.local ? 'Files open in one Real-Debrid results tab.' : 'Accepted and uncertain sends are skipped.';
     }
@@ -2417,9 +2402,9 @@
       if (hidden) detail.push('Hidden on page');
       const meta = metadata(title, detail.join(' · '));
       if (selecting) {
-        const jd = jdState(group);
+        const rdt = rdtState(group);
         const rd = localState(group);
-        const state = [rd ? 'Local · ' + rd : '', jd ? 'JD ' + (jd === 'unknown' ? 'delivery unknown' : jd) : ''].filter(Boolean).join(' · ');
+        const state = [rd ? 'Local · ' + rd : '', rdt ? 'RDT ' + (rdt === 'unknown' ? 'delivery unknown' : rdt) : ''].filter(Boolean).join(' · ');
         if (state) meta.append(element('div', 'state ' + (/failed|unknown/.test(state) ? 'warn' : 'ok'), state));
         const label = element('label');
         const box = checkBox('Select ' + title, selected.has(group), value => {
@@ -2442,7 +2427,7 @@
         }
       } else {
         const actions = element('div', 'actions');
-        for (const action of ['RD', 'JD']) {
+        for (const action of ['RD', 'RDT']) {
           const button = command('', () => runFromPanel(group, action));
           labelButton(button, action, group, display === 'compact');
           focusKeys.set(button, action + group.url);
@@ -2471,7 +2456,7 @@
       for (const group of groups.values()) {
         group.files = null;
         if (group.rd !== 'unlocking') group.rd = '';
-        group.jd = '';
+        group.rdt = '';
         releaseGroup(group);
         group.pairs.forEach(renderPair);
       }
@@ -2496,9 +2481,9 @@
     const scroll = body.scrollTop;
     body.replaceChildren();
     panel.submit.hidden = true;
-    panel.destination.hidden = !['select','quick'].includes(view);
-    panel.target.value = panel.local ? 'local' : 'jd';
-    panel.hint.textContent = panel.local ? 'Download uses Real-Debrid and your browser.' : 'Accepted means JDownloader received the request.';
+    panel.destination.hidden = !rdtBase || !['select','quick'].includes(view);
+    panel.target.value = panel.local ? 'local' : 'rdt';
+    panel.hint.textContent = panel.local ? 'Download uses Real-Debrid and your browser.' : 'Keep this tab open until RDT accepts all jobs.';
     if (view === 'settings') {
       panel.hint.textContent = 'Settings apply to this browser profile.';
       preferences(body);
@@ -2566,7 +2551,8 @@
     }
     const destination = element('label', 'destination', 'Batch destination');
     const target = element('select');
-    for (const [value, text] of [['local', 'Local downloads'], ['jd', 'JDownloader']]) {
+    for (const [value, text] of [['local', 'Local downloads'], ['rdt', 'RDT']]) {
+      if (!rdtBase && value !== 'local') continue;
       const option = element('option', '', text);
       option.value = value;
       target.append(option);
@@ -2599,7 +2585,7 @@
       const from = hosts.length === 1 ? ' from ' + hosts[0] : ' from ' + hosts.length + ' hosts';
       const local = panel.local;
       const action = local ? 'Download ' : 'Send ';
-      const destination = local ? ' locally via Real-Debrid?' : ' to JDownloader?';
+      const destination = local ? ' locally via Real-Debrid?' : ' to RDT?';
       if (!window.confirm(caution + action + batch.length + ' selected links' + from + destination)) return;
       const options = { hidden: new Set(panel.hidden) };
       if (local) void downloadLocally(batch, options);
@@ -2738,23 +2724,23 @@
       refreshPanel();
     });
     GM_registerMenuCommand('Refresh Real-Debrid supported hosts', refreshHosts);
-    GM_registerMenuCommand('Send all supported page links to JDownloader', sendPageLinksToJDownloader);
-    GM_registerMenuCommand('Show status and test JDownloader endpoint', showConnectionStatus);
+    if (rdtBase) GM_registerMenuCommand('Send all supported page links to RDT', sendPageLinksToRDT);
+    if (rdtBase) GM_registerMenuCommand('Show status and test RDT endpoint', showConnectionStatus);
   }
 
   registerMenuCommands();
   if (!document.body) return;
   if (typeof document.body.attachShadow === 'function') {
     try { installPanel(); } catch {
-      console.warn('[RD + JD] Panel unavailable. Using inline controls.');
+      console.warn('[RD + RDT] Panel unavailable. Using inline controls.');
     }
   }
   // Read the ledger once, including when only inline controls are available.
   try { syncRecent(true); } catch {
-    console.warn('[RD + JD] Could not load recent download status.');
+    console.warn('[RD + RDT] Could not load recent download status.');
   }
   startObserver();
   loader?.onAccessChange?.(setPageAccess);
   startSupportedHostsSync();
-  loadSupportedHosts().catch(error => console.error('[RD + JD] Initialization failed.', error));
+  loadSupportedHosts().catch(error => console.error('[RD + RDT] Initialization failed.', error));
 })();
