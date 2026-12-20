@@ -2114,7 +2114,7 @@ test('URLs the RDT text parser would silently truncate are never posted', async 
   }
 });
 
-function safariRelay(t, { reply, stall = false } = {}) {
+function safariRelay(t, { reply } = {}) {
   const shared = liveStorage();
   const windows = [], saved = new Map(), calls = [];
   const options = { script: loader, prepare(w) {
@@ -2125,19 +2125,22 @@ function safariRelay(t, { reply, stall = false } = {}) {
       windows.push(tab);
       return tab;
     };
-    w.GM_saveTab = (data, cb) => {
-      saved.set(w, structuredClone(data));
-      if (stall && cb) windows.at(-1).resume = cb;
-      else cb?.();
-    };
-    w.GM_getTabs = cb => cb(Object.fromEntries([...saved.values()].entries()));
+    // Safari may not invoke save callbacks or send a storage change event.
+    w.GM_saveTab = data => saved.set(w, structuredClone(data));
+    w.GM_getTabs = cb => queueMicrotask(() => cb(Object.fromEntries([...saved.values()].entries())));
+    const timeout = w.setTimeout.bind(w);
+    w.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 200 ? 8 : ms, ...args);
     w.fetch = async (url, init) => {
       calls.push({ url, init });
       return reply ?? { status: 200, text: async () => init.method === 'GET' ? versionResponse : jobResponse };
     };
   }};
   const open = url => page(t, sample, shared, { ...options, url });
-  return { shared, windows, saved, calls, open, visit: () => open(windows.at(-1).url) };
+  return { shared, windows, saved, calls, open, async visit() {
+    const worker = await open(windows.at(-1).url);
+    await wait(55);
+    return worker;
+  }};
 }
 
 test('Safari uses a private one-shot tab for protected version and delivery without exposing the links', async t => {
@@ -2172,8 +2175,9 @@ test('Safari uses a private one-shot tab for protected version and delivery with
     links: 'https://files.example/item?t=opaque#part', torrent: {category:'manual-ddl',downloadRetryAttempts:3}
   });
   assert.equal(r.windows[1].closed, true);
-  assert.deepEqual(r.saved.get(h.w), {});
-  assert.doesNotMatch(JSON.stringify([r.windows, r.shared.data.get('rdJdLoader.rdtSignal.v1')]), /opaque|files\.example|oauth/i);
+  assert.deepEqual(r.saved.get(h.w) ?? {}, {});
+  assert.doesNotMatch(JSON.stringify(r.windows), /opaque|files\.example|oauth/i);
+  assert.ok(![...r.shared.data.keys()].some(key => key.includes('rdtSignal')));
   assert.equal(h.rdt().textContent, '✓ Accepted');
   assert.equal(h.requests.length, 0);
   await r.visit();
@@ -2182,20 +2186,19 @@ test('Safari uses a private one-shot tab for protected version and delivery with
 
 test('Safari cancels a changed link, exclusion or server while the background tab is opening', async t => {
   for (const action of ['link', 'server', 'excluded', 'pagehide']) {
-    const r = safariRelay(t, {stall:true});
+    const r = safariRelay(t);
     const h = await r.open();
     h.click(h.rdt());
     await wait(175);
-    await r.visit();
     if (action === 'link') h.d.querySelector('a').href = 'https://files.example/changed';
     if (action === 'server') r.shared.data.set(profileKey, {...approved, rdtBase:'https://rdt.invalid/new/'});
     if (action === 'excluded') r.shared.data.set(profileKey, blocked);
     if (action === 'pagehide') h.w.dispatchEvent(new h.w.Event('pagehide'));
-    r.windows[0].resume();
+    await r.visit();
     await tick();
     assert.equal(r.calls.length, 0);
     assert.equal(r.windows[0].closed, true);
-    assert.deepEqual(r.saved.get(h.w), {});
+    assert.deepEqual(r.saved.get(h.w) ?? {}, {});
   }
 });
 
@@ -2230,5 +2233,5 @@ test('Safari keeps ambiguous writes protected and redacts RDT errors', async t =
   await r.visit();
   assert.equal(h.rdt().textContent, 'Check RDT');
   assert.equal(r.calls.length, 1);
-  assert.doesNotMatch(h.root.textContent + JSON.stringify(r.shared.data.get('rdJdLoader.rdtSignal.v1')), /private server message/);
+  assert.doesNotMatch(h.root.textContent + JSON.stringify([...r.saved.values()]), /private server message/);
 });
