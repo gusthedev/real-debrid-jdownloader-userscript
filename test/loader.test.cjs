@@ -31,7 +31,7 @@ globalThis.runs.push({ version: '${version}', config: globalThis.RD_JD_CONFIG })
 
 const PROFILE = 'rdJdLoader.profile.v1';
 const configuredProfile = {
-  jdownloaderEndpoint: 'https://jd.invalid:8181/flash/add', authorizedHost: 'jd.invalid', excludedDomains: ['example.com']
+  rdtBase: 'https://rdt.invalid:8181/base/', authorizedHost: 'rdt.invalid', excludedDomains: ['example.com']
 };
 
 function runLoader(storageValues = {}, {
@@ -112,7 +112,7 @@ test('configured install fetches current main as raw source, caches, and execute
   assert.equal(h.storage.get(STORAGE.etag), '"core-721"');
   assert.deepEqual(h.runs(), ['7.2.1']);
   assert.equal(h.context.runs[0].config, h.context.RD_JD_CONFIG);
-  assert.equal(h.context.runs[0].config.jdownloaderEndpoint, configuredProfile.jdownloaderEndpoint);
+  assert.equal(h.context.runs[0].config.rdtBase, configuredProfile.rdtBase);
   assert.deepEqual(Array.from(h.context.runs[0].config.excludedDomains), ['example.com']);
   assert.equal(Object.isFrozen(h.context.runs[0].config), true);
   assert.deepEqual(h.alerts, []);
@@ -172,7 +172,7 @@ test('manual update bypasses caches despite a fresh cache and reports the new ve
   assert.equal(h.storage.get(STORAGE.source), core());
   assert.equal(h.storage.get(STORAGE.etag), '"new-core"');
   assert.deepEqual(h.runs(), ['7.2.0']);
-  assert.equal(h.alerts.at(-1), '[RD + JD loader] Shared core 7.2.1 was saved. Reload the page to use it.');
+  assert.equal(h.alerts.at(-1), '[RD + RDT loader] Shared core 7.2.1 was saved. Reload the page to use it.');
 });
 
 test('manual 304 reports the cached version and leaves source and ETag intact', () => {
@@ -185,7 +185,7 @@ test('manual 304 reports the cached version and leaves source and ETag intact', 
   assert.equal(h.storage.get(STORAGE.source), core());
   assert.equal(h.storage.get(STORAGE.etag), '"core-721"');
   assert.deepEqual(h.runs(), ['7.2.1']);
-  assert.equal(h.alerts.at(-1), '[RD + JD loader] The shared core is current (7.2.1).');
+  assert.equal(h.alerts.at(-1), '[RD + RDT loader] The shared core is current (7.2.1).');
 });
 
 test('manual unchanged 200 reports current and clears a missing ETag', () => {
@@ -197,7 +197,7 @@ test('manual unchanged 200 reports current and clears a missing ETag', () => {
   assert.equal(h.storage.get(STORAGE.source), core());
   assert.equal(h.storage.has(STORAGE.etag), false);
   assert.deepEqual(h.runs(), ['7.2.1']);
-  assert.equal(h.alerts.at(-1), '[RD + JD loader] The shared core is current (7.2.1).');
+  assert.equal(h.alerts.at(-1), '[RD + RDT loader] The shared core is current (7.2.1).');
 });
 
 test('304 without a valid cache fails instead of claiming an unknown version is current', () => {
@@ -442,7 +442,7 @@ test('a partial startup cannot inject a second core on wake or prevent an update
   assert.equal(next.requests.length, 0);
 });
 
-const setup = 'Configure JDownloader and exclusions';
+const setup = 'Configure RDT and exclusions';
 function configure(h, answers, approve = true) {
   let confirmation;
   h.context.window.prompt = () => answers.shift() ?? null;
@@ -474,7 +474,7 @@ test('both existing identities use matching native release URLs and equivalent l
     assert.deepEqual(values('connect'), ['api.github.com', 'api.real-debrid.com']);
     assert.deepEqual(values('match'), ['*://*/*']);
     assert.match(source, /^\/\/ @noframes$/m);
-    assert.doesNotMatch(source, /@require|@updateURL\s+none|jdownloaderEndpoint:\s*['"]/);
+    assert.doesNotMatch(source, /@require|@updateURL\s+none|(?:rdtBase|jdownloaderEndpoint):\s*['"]https?:\/\/(?!disabled\.invalid\/)/);
     const exclusions = new Set(values('exclude'));
     for (const d of ['mdblist.com','imdb.com','soundcloud.com','mediafire.com','google.com','real-debrid.com',
       'icloud.com','apple.com','cnn.com','facebook.com','instagram.com','x.com','threads.net','chatgpt.com','youtube.com']) {
@@ -487,7 +487,7 @@ test('unconfigured or invalid profiles leave cached code, OAuth and network idle
   for (const value of [null, false, {}, [], 'text', { ...configuredProfile, authorizedHost:'*' },
     { ...configuredProfile, authorizedHost:'invalid' }, { ...configuredProfile, excludedDomains:'oops' },
     { ...configuredProfile, excludedDomains:[null] }, { ...configuredProfile, excludedDomains:['a..b'] },
-    { ...configuredProfile, jdownloaderEndpoint:'https://user:pass@jd.invalid/add' }]) {
+    { ...configuredProfile, rdtBase:'https://user:pass@rdt.invalid/add' }]) {
     const data = { [PROFILE]:value, [STORAGE.source]:core(), rdOauthAccessToken:'fixture' };
     const h = runLoader(data, { configured:false });
     assert.deepEqual([...h.menus.keys()], [setup]);
@@ -501,8 +501,8 @@ test('unconfigured or invalid profiles leave cached code, OAuth and network idle
 
 test('explicit configuration survives replacement and normalizes domain boundaries before any work', () => {
   const h = runLoader({}, {configured:false});
-  const confirmation = configure(h, ['https://JD.invalid:8181/flash/add', ' .EXAMPLE.com.,example.com ']);
-  assert.match(confirmation, /jd\.invalid:8181\/flash\/add/);
+  const confirmation = configure(h, ['https://RDT.invalid:8181/base/', ' .EXAMPLE.com.,example.com ']);
+  assert.match(confirmation, /rdt\.invalid:8181\/base\//);
   assert.deepEqual(structuredClone(h.storage.get(PROFILE)), configuredProfile);
   assert.equal(h.storage.size, 1);
   assert.equal(h.requests.length, 0);
@@ -518,20 +518,20 @@ test('explicit configuration survives replacement and normalizes domain boundari
   const updated = runLoader(h.storage, {configured:false, hostname:'notexample.com', script});
   assertRequest(updated.requests[0]);
   respond(updated.requests[0], core());
-  assert.equal(updated.context.RD_JD_CONFIG.jdownloaderEndpoint, configuredProfile.jdownloaderEndpoint);
+  assert.equal(updated.context.RD_JD_CONFIG.rdtBase, configuredProfile.rdtBase);
   assert.ok(Object.isFrozen(updated.context.RD_JD_CONFIG.excludedDomains));
   const requests = JSON.stringify(updated.requests);
-  assert.ok(!requests.includes('jd.invalid'));
+  assert.ok(!requests.includes('rdt.invalid'));
   assert.ok(!requests.includes('example.com'));
 });
 
 test('cancellation, refusal, invalid endpoints and invalid exclusions never partially write settings', () => {
   const h = runLoader({[PROFILE]:configuredProfile,[STORAGE.lastAttempt]:NOW});
-  const url = 'http://localhost:9666/flash/add';
-  for (const bad of ['', 'javascript:alert(1)', 'file:///path','https://user:pass@jd.invalid/add',
-    'https://jd.invalid/add?token=x', 'https://jd.invalid/add#', 'https://jd.invalid/', 'https://*.invalid/add',
+  const url = 'http://localhost:9000';
+  for (const bad of ['javascript:alert(1)', 'file:///path','https://user:pass@rdt.invalid/add',
+    'https://rdt.invalid/add?token=x', 'https://rdt.invalid/add#', 'https://rdt.invalid/flash/add', 'https://*.invalid/add',
     'https://test.api.github.com/add', 'https://%61.invalid/add',
-    'https://api.real-debrid.com/add','https://api.github.com/add','https://jdownloader.example.com/flash/add']) {
+    'https://api.real-debrid.com/add','https://api.github.com/add','https://rdt.invalid/Api/Torrents/UploadDdlLinks']) {
     configure(h,[bad,'']);
     assert.equal(h.storage.get(PROFILE),configuredProfile);
   }
@@ -561,23 +561,23 @@ test('in-place migration keeps the offline core, OAuth, settings, history and up
     'rdJdLoader.sharedCore.backup.v1':'retired',
     [STORAGE.status]:{...values[STORAGE.status], failedVersion:'7.7.1'}
   }, {configured:false});
-  configure(h,[configuredProfile.jdownloaderEndpoint,'example.com']);
+  configure(h,[configuredProfile.rdtBase,'example.com']);
   const after = runLoader(h.storage,{configured:false});
   assert.deepEqual(after.runs(),['7.7.0']);
   assert.deepEqual(after.requests,[]);
   assert.deepEqual(structuredClone(Object.fromEntries(after.storage)), { ...values, [PROFILE]:configuredProfile });
-  assert.doesNotMatch(JSON.stringify(h.alerts),/synthetic-|jd\.invalid/);
+  assert.doesNotMatch(JSON.stringify(h.alerts),/synthetic-|rdt\.invalid/);
 });
 
-test('cached builds cannot accidentally redirect JD, pass OAuth to JD or submit to stale destinations', () => {
+test('cached builds cannot accidentally redirect RDT, pass OAuth to RDT or submit to stale destinations', () => {
   const src = core() + '\nglobalThis.send = GM_xmlhttpRequest;';
   const h = runLoader({[PROFILE]:configuredProfile,[STORAGE.lastAttempt]:NOW,[STORAGE.source]:src});
   let blocked = 0;
   const submit = (url,headers={}) => h.context.send({method:'POST',url,headers,onerror(){blocked++;}});
-  const url = configuredProfile.jdownloaderEndpoint;
+  const url = configuredProfile.rdtBase + 'Api/Torrents/UploadDdlLinks';
   submit(url);
   assert.equal(h.requests[0].redirect,'error');
-  submit('https://other.jd.invalid/flash/add');
+  submit('https://other.rdt.invalid/flash/add');
   submit(url + '/different');
   submit(url, {authorization:'Bearer fixture'});
   submit('https://api.real-debrid.com.evil.invalid/');
@@ -597,7 +597,7 @@ test('cached builds cannot accidentally redirect JD, pass OAuth to JD or submit 
 });
 
 const excludedProfile = { ...configuredProfile, excludedDomains: ['page.invalid'] };
-const movedProfile = { ...configuredProfile, authorizedHost: 'new.invalid', jdownloaderEndpoint: 'https://new.invalid/add' };
+const movedProfile = { ...configuredProfile, authorizedHost: 'new.invalid', rdtBase: 'https://new.invalid/add/' };
 
 test('loader checks only the public version file and cannot forward profile data or run a response', async () => {
   const h = runLoader({ [PROFILE]: configuredProfile, [STORAGE.source]: core(), [STORAGE.lastAttempt]: NOW,
@@ -605,7 +605,7 @@ test('loader checks only the public version file and cannot forward profile data
   const check = h.context.RD_JD_LOADER.fetchLoaderVersion;
   const url = SHARED_SCRIPT_URL.replace('real-debrid-jdownloader.user.js', 'loader-version.txt');
   const before = new Map(h.storage);
-  const result = check({ url: configuredProfile.jdownloaderEndpoint, headers: { Authorization: 'synthetic-token' } });
+  const result = check({ url: configuredProfile.rdtBase, headers: { Authorization: 'synthetic-token' } });
   const [req] = h.requests;
   assert.equal(req.url, url);
   assert.equal(req.method, 'GET');
@@ -613,7 +613,7 @@ test('loader checks only the public version file and cannot forward profile data
   assert.equal(req.anonymous, true);
   assert.equal(req.nocache, true);
   assert.equal(req.headers.Accept, 'application/vnd.github.raw+json');
-  assert.doesNotMatch(JSON.stringify(req), /jd\.invalid|page\.invalid|synthetic-token|Authorization/);
+  assert.doesNotMatch(JSON.stringify(req), /rdt\.invalid|page\.invalid|synthetic-token|Authorization/);
   respond(req, '1.3.10\n');
   assert.equal(await result, '1.3.10');
   for (const response of [
@@ -665,14 +665,14 @@ test('live profile blocks all new API calls and old core menus even without a st
     h.checkManually();
     send('https://api.real-debrid.com/oauth/v2/token');
     send('https://api.real-debrid.com/rest/1.0/unrestrict/link');
-    send(configuredProfile.jdownloaderEndpoint);
+    send(configuredProfile.rdtBase + 'Api/Torrents/UploadDdlLinks');
   }
   assert.equal(h.context.used, undefined);
   assert.equal(h.requests.length, 0);
   assert.equal(rejected, 9);
   h.storage.set(PROFILE, movedProfile);
-  send(configuredProfile.jdownloaderEndpoint);
-  send(movedProfile.jdownloaderEndpoint);
+  send(configuredProfile.rdtBase + 'Api/Torrents/UploadDdlLinks');
+  send(movedProfile.rdtBase + 'Api/Torrents/UploadDdlLinks');
   send('https://api.real-debrid.com/rest/1.0/unrestrict/link');
   assert.equal(rejected, 11);
   assert.equal(h.requests.length, 1);
@@ -714,7 +714,7 @@ test('initial download and waiting peers use the last approved profile at execut
   respond(a.requests[0], core());
   for (const h of [a, b]) {
     assert.deepEqual(h.runs(), ['7.2.1']);
-    assert.equal(h.context.runs[0].config.jdownloaderEndpoint, movedProfile.jdownloaderEndpoint);
+    assert.equal(h.context.runs[0].config.rdtBase, movedProfile.rdtBase);
   }
   assert.deepEqual(c.runs(), [], 'an initially excluded page never opts itself in');
 });
@@ -735,7 +735,7 @@ test('cold waiters recheck the current profile on status and recover a missed st
     waiting.wake(event);
     waiting.wake('pageshow');
     assert.deepEqual(waiting.runs(), ['7.2.1']);
-    assert.equal(waiting.context.runs[0].config.jdownloaderEndpoint, movedProfile.jdownloaderEndpoint);
+    assert.equal(waiting.context.runs[0].config.rdtBase, movedProfile.rdtBase);
     assert.equal(waiting.requests.length, 0);
   }
 });
@@ -760,7 +760,7 @@ test('live startup recovers a missed cache fill once for both identities without
     h.wake('focus');
     h.wake('pageshow');
     assert.deepEqual(h.runs(), ['7.2.1']);
-    assert.equal(h.context.runs[0].config.jdownloaderEndpoint, movedProfile.jdownloaderEndpoint);
+    assert.equal(h.context.runs[0].config.rdtBase, movedProfile.rdtBase);
     assert.equal(h.requests.length, 0);
   }
 });
@@ -806,4 +806,54 @@ test('startup failure cannot discard a replacement installed during execution', 
   const h = runLoader({[STORAGE.source]:failed, [STORAGE.lastAttempt]:NOW});
   assert.equal(h.storage.get(STORAGE.source), replacement);
   assert.deepEqual(runLoader(h.storage).runs(), ['8.0.1']);
+});
+
+
+test('local-only profiles keep exclusions, require no host and block all remote jobs', () => {
+  const h = runLoader({}, { configured: false });
+  configure(h, ['', 'example.com']);
+  assert.deepEqual(structuredClone(h.storage.get(PROFILE)), { rdtBase: '', authorizedHost: '', excludedDomains: ['example.com'] });
+  h.storage.set(STORAGE.source, core() + '\nglobalThis.send = GM_xmlhttpRequest;');
+  h.storage.set(STORAGE.lastAttempt, NOW);
+  const tab = runLoader(h.storage);
+  assert.equal(tab.context.RD_JD_LOADER.canSendToRDT(), false);
+  tab.context.send({ method: 'POST', url: 'https://rdt.invalid/Api/Torrents/UploadDdlLinks' });
+  assert.equal(tab.requests.length, 0);
+  assert.deepEqual(runLoader(h.storage, { hostname: 'sub.example.com' }).runs(), []);
+});
+
+test('cached 7.x can still run locally during migration but cannot send to the retired destination', () => {
+  const legacy = { jdownloaderEndpoint: 'https://old.invalid/flash/add', authorizedHost: 'old.invalid', excludedDomains: ['example.com'] };
+  const src = core('7.7.9') + `
+    const loaderConfig = globalThis.RD_JD_CONFIG;
+    globalThis.legacyUrl = new URL(loaderConfig.jdownloaderEndpoint);
+    globalThis.send = GM_xmlhttpRequest;`;
+  const h = runLoader({ [PROFILE]: legacy, [STORAGE.source]: src, [STORAGE.lastAttempt]: NOW });
+  assert.equal(h.context.legacyUrl.hostname, 'disabled.invalid');
+  assert.equal(h.context.RD_JD_LOADER.canSendToJD(), false);
+  h.context.send({ method: 'POST', url: legacy.jdownloaderEndpoint });
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.storage.get(PROFILE), legacy);
+  configure(h, ['https://rdt.invalid:8181/base', 'example.com']);
+  assert.deepEqual(structuredClone(h.storage.get(PROFILE)), configuredProfile);
+  assert.equal(h.context.RD_JD_LOADER.canSendToRDT(), false);
+  assert.equal(runLoader(h.storage).context.RD_JD_LOADER.canSendToRDT(), true);
+});
+
+test('RDT transport permits exactly one read and one write route and rejects injected headers', () => {
+  const h = runLoader({ [STORAGE.source]: core() + '\nglobalThis.send = GM_xmlhttpRequest;', [STORAGE.lastAttempt]: NOW });
+  const send = (method, route, headers) => h.context.send({method, url: configuredProfile.rdtBase + route, headers});
+  const read = 'Api/Settings/Version', write = 'Api/Torrents/UploadDdlLinks';
+  send('POST', read);
+  send('GET', write);
+  send('GET', 'Api/Settings');
+  send('POST', 'Api/Authentication/Login');
+  send('POST', write + '?secret');
+  send('POST', write, { Cookie: 'private' });
+  send('POST', write, { Authorization: 'private' });
+  assert.equal(h.requests.length, 0);
+  send('GET', read);
+  send('POST', write);
+  assert.equal(h.requests.length, 2);
+  assert.ok(h.requests.every(r => r.redirect === 'error'));
 });

@@ -1,5 +1,7 @@
 'use strict';
 const { test } = require('node:test');
+const jobResponse = JSON.stringify({torrentId: '84e5f228-4e67-45cd-befb-0e95dbc342c6'});
+const versionResponse = JSON.stringify({version: '2.0.147.0'});
 const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 const { readFileSync } = require('node:fs');
@@ -68,7 +70,7 @@ async function page(t, markup = sample, shared = storage(), { crypto = webcrypto
   Object.defineProperty(w, 'crypto', { value:crypto });
   Object.assign(w, {
     TextEncoder,
-    RD_JD_CONFIG: { jdownloaderEndpoint: 'https://jd.example/add', excludedDomains: [] },
+    RD_JD_CONFIG: { rdtBase: 'https://rdt.example/', excludedDomains: [] },
     GM_getValue: (key, fallback) => shared.data.has(key) ? structuredClone(shared.data.get(key)) : fallback,
     GM_deleteValue: key => shared.data.delete(key),
     GM_setValue(key, value) {
@@ -98,28 +100,28 @@ async function page(t, markup = sample, shared = storage(), { crypto = webcrypto
   await tick();
   const get = s => root.querySelector(s);
   const action = text => [...root.querySelectorAll('button')].find(b => b.textContent === text);
-  const useJD = () => menus.get('Send all supported page links to JDownloader')();
-  const jd = () => d.querySelector(controls + ' button:last-child');
+  const useRDT = () => menus.get('Send all supported page links to RDT')();
+  const rdt = () => d.querySelector(controls + ' button:last-child');
   const rd = () => d.querySelector(controls + ' button:first-child');
-  const respond = (request, responseText = 'success') => request.onload({ status:200, responseText, finalUrl:request.url });
-  return { w, d, requests, prompts, menus, popups, root, get, action, click, key, jd, rd, respond, shared, useJD };
+  const respond = (request, responseText = jobResponse) => request.onload({ status:200, responseText, finalUrl:request.url });
+  return { w, d, requests, prompts, menus, popups, root, get, action, click, key, rdt, rd, respond, shared, useRDT };
 }
 
 test('copied rows, detached controls, moves, and unsupported substitutions reconcile without orphan buttons', async t => {
-  const {d, click, requests, jd, rd} = await page(t);
+  const {d, click, requests, rdt, rd} = await page(t);
   const p = d.querySelector('p');
   const copy = p.cloneNode(true);
   p.after(copy);
   await wait(200);
   assert.equal(copy.querySelectorAll('button').length, 2);
   assert.equal(copy.querySelector('button').textContent, 'Download');
-  const original = jd();
+  const original = rdt();
   original.parentNode.remove();
   await wait(200);
-  assert.equal(jd(), original);
+  assert.equal(rdt(), original);
   const link = p.querySelector('a');
   link.removeAttribute('href');
-  click(jd());
+  click(rdt());
   assert.equal(p.querySelector(controls), null);
   copy.querySelector('a').href = 'https://unsupported.example/';
   click(rd());
@@ -142,8 +144,8 @@ test('YouTube destinations have no inline or batch actions even when advertised 
   assert.equal(h.get('.dock').textContent, '1 link');
   h.key('KeyS');
   assert.equal(h.get('footer .primary').textContent, 'Download 1 locally');
-  await h.useJD();
-  assert.equal(h.get('footer .primary').textContent, 'Send 1 to JDownloader');
+  await h.useRDT();
+  assert.equal(h.get('footer .primary').textContent, 'Send 1 to RDT');
   assert.equal(h.requests.length, 0);
 });
 
@@ -166,43 +168,43 @@ test('inline send coordinates with repeated links and other tabs, retaining only
   const shared = storage();
   const a = await page(t, sample.repeat(2), shared);
   const b = await page(t, sample, shared);
-  a.jd().click();
+  a.rdt().click();
   assert.equal(a.requests.length, 0, 'scripts cannot trigger privileged sends');
-  a.click(a.jd());
+  a.click(a.rdt());
   assert.ok([...a.d.querySelectorAll(controls + ' button:last-child')].every(x => x.disabled));
   await wait(160);
   assert.equal(a.requests.length, 1);
-  assert.equal(b.jd().disabled, true);
+  assert.equal(b.rdt().disabled, true);
   a.respond(a.requests[0]);
   await tick();
-  assert.equal(a.jd().textContent, '✓ Accepted');
-  assert.equal(b.jd().textContent, '✓ Accepted');
+  assert.equal(a.rdt().textContent, '✓ Accepted');
+  assert.equal(b.rdt().textContent, '✓ Accepted');
   const ledger = shared.data.get('rdJd.recent.v1');
   assert.equal(ledger.length, 1);
   assert.match(ledger[0].key, /^[a-f0-9]{64}$/);
   assert.doesNotMatch(JSON.stringify(ledger), /files.example|opaque|North Pier/);
-  await b.useJD();
+  await b.useRDT();
   assert.equal(b.get('.primary').disabled, true);
   assert.equal(b.requests.length, 0);
   b.w.confirm = () => false;
-  b.click(b.jd());
+  b.click(b.rdt());
   assert.equal(b.requests.length, 0);
 });
 
 test('selection excludes hidden rows, groups duplicates and rechecks before sending', async t => {
   const h = await page(t, sample.repeat(2) + '<a href="https://files.example/b">Notes</a><a hidden href="https://files.example/c">Hidden</a>');
-  await h.useJD();
+  await h.useRDT();
   const boxes = h.root.querySelectorAll('.row input');
   assert.deepEqual([...boxes].map(c => c.checked), [true,true,false]);
   boxes[1].click();
-  assert.equal(h.get('.primary').textContent, 'Send 1 to JDownloader');
+  assert.equal(h.get('.primary').textContent, 'Send 1 to RDT');
   h.click(h.get('.primary'));
   await wait(155);
   assert.equal(h.requests.length, 1);
-  assert.equal(new URLSearchParams(h.requests[0].data).get('urls'), 'https://files.example/item?t=opaque#part');
+  assert.equal(JSON.parse(h.requests[0].data).links, 'https://files.example/item?t=opaque#part');
   h.respond(h.requests[0]);
   await tick();
-  await h.useJD();
+  await h.useRDT();
   h.click(h.get('.primary'));
   h.d.querySelector('a[href$="/b"]').href = 'https://files.example/changed';
   await wait(155);
@@ -214,20 +216,20 @@ test('selection excludes hidden rows, groups duplicates and rechecks before send
 
 test('timeouts are uncertain, rejected requests are retryable, and failures never imply success', async t => {
   const h = await page(t);
-  h.click(h.jd());
+  h.click(h.rdt());
   await wait(160);
-  h.respond(h.requests[0], 'failed');
+  h.requests[0].onload({status:403});
   await tick();
-  assert.equal(h.jd().textContent, 'Retry JD');
-  h.click(h.jd());
+  assert.equal(h.rdt().textContent, 'Retry RDT');
+  h.click(h.rdt());
   await wait(160);
   h.requests[1].ontimeout();
   await tick();
-  assert.equal(h.jd().textContent, 'Check JD');
-  await h.useJD();
+  assert.equal(h.rdt().textContent, 'Check RDT');
+  await h.useRDT();
   assert.equal(h.get('.primary').disabled, true);
   h.w.confirm = () => false;
-  h.click(h.jd());
+  h.click(h.rdt());
   assert.equal(h.requests.length, 2);
 });
 
@@ -484,8 +486,8 @@ test('loader notices are local to the installation and optional when version sha
 
 test('the native loader routes the core connection probe only to the approved private endpoint', async t => {
   const shared = storage();
-  const jdownloaderEndpoint = 'https://private.invalid:8123/flash/add';
-  shared.data.set('rdJdLoader.profile.v1', { jdownloaderEndpoint, authorizedHost: 'private.invalid', excludedDomains: [] });
+  const rdtBase = 'https://private.invalid:8123/base/';
+  shared.data.set('rdJdLoader.profile.v1', { rdtBase, authorizedHost: 'private.invalid', excludedDomains: [] });
   shared.data.set('rdJdLoader.sharedCore.source.v1', source);
   shared.data.set('rdJdLoader.sharedCore.lastAttempt.v1', Date.now());
   shared.data.set('rdOauthAccessToken', 'synthetic-token');
@@ -495,14 +497,14 @@ test('the native loader routes the core connection probe only to the approved pr
   h.click(h.action('Test connection'));
   assert.equal(h.requests.length, 1);
   const [probe] = h.requests;
-  assert.equal(probe.url, jdownloaderEndpoint);
-  assert.equal(probe.method, 'POST');
+  assert.equal(probe.url, rdtBase + 'Api/Settings/Version');
+  assert.equal(probe.method, 'GET');
   assert.equal(probe.redirect, 'error');
-  assert.equal(new URLSearchParams(probe.data).get('urls'), '');
+  assert.equal(probe.data, undefined);
   assert.doesNotMatch(JSON.stringify(probe), /synthetic-token/);
-  h.respond(probe, 'failed');
+  h.respond(probe, versionResponse);
   await tick();
-  assert.match(h.get('section').textContent, /Interface reachable/);
+  assert.match(h.get('section').textContent, /Connected · 2\.0\.147\.0/);
   assert.doesNotMatch(h.root.textContent, /private\.invalid/);
 });
 
@@ -511,7 +513,7 @@ test('excluded pages and a host discovery outage do not reject an update', async
   shared.data.clear();
   shared.data.set('rdJdLoader.sharedCore.source.v1', source);
   shared.data.set('rdJdLoader.sharedCore.lastAttempt.v1', Date.now());
-  const profile = {jdownloaderEndpoint:'https://jd.example/add', authorizedHost:'jd.example', excludedDomains:['page.example']};
+  const profile = {rdtBase:'https://rdt.example/', authorizedHost:'rdt.example', excludedDomains:['page.example']};
   shared.data.set('rdJdLoader.profile.v1', profile);
   const excluded = await page(t, sample, shared, { script: loader });
   assert.equal(excluded.root, undefined);
@@ -541,18 +543,18 @@ test('keyboard navigation, display preferences, diagnostics and focus return', a
     select.dispatchEvent(new h.w.Event('change'));
   };
   setMode('compact');
-  assert.equal(h.jd().textContent, 'JD');
-  assert.match(h.jd().getAttribute('aria-label'), /JDownloader/);
+  assert.equal(h.rdt().textContent, 'RDT');
+  assert.match(h.rdt().getAttribute('aria-label'), /RDT/);
   setMode('hidden');
-  assert.equal(h.jd().parentNode.hidden, true);
+  assert.equal(h.rdt().parentNode.hidden, true);
   assert.equal(h.shared.data.get('rdJd.display.page.example'), 'hidden');
   setMode('full');
   h.click(h.action('Test connection'));
-  assert.equal(new URLSearchParams(h.requests[0].data).get('urls'), '');
-  h.respond(h.requests[0], 'failed');
+  assert.equal(h.requests[0].data, undefined);
+  h.respond(h.requests[0], versionResponse);
   await tick();
-  assert.match(h.get('section').textContent, /Interface reachable/);
-  assert.doesNotMatch(h.root.textContent, /jd.example/);
+  assert.match(h.get('section').textContent, /Connected · 2\.0\.147\.0/);
+  assert.doesNotMatch(h.root.textContent, /rdt.example/);
   h.click(h.action('Close'));
   assert.equal(h.root.activeElement, h.get('.dock'));
 });
@@ -584,49 +586,47 @@ test('two near-simultaneous clicks in different tabs produce one POST with share
   const shared = storage();
   const a = await page(t, sample, shared);
   const b = await page(t, sample, shared);
-  a.click(a.jd());
-  b.click(b.jd());
+  a.click(a.rdt());
+  b.click(b.rdt());
   await wait(180);
   const submitted = [...a.requests, ...b.requests];
   assert.equal(submitted.length, 1);
   a.respond(submitted[0]);
   await tick();
-  assert.equal(a.jd().textContent, '✓ Accepted');
-  assert.equal(b.jd().textContent, '✓ Accepted');
+  assert.equal(a.rdt().textContent, '✓ Accepted');
+  assert.equal(b.rdt().textContent, '✓ Accepted');
 });
 
 test('abandoned sends become uncertain, then expire, without an automatic retry', async t => {
   const shared = storage();
   const a = await page(t, sample, shared);
-  a.click(a.jd());
+  a.click(a.rdt());
   await wait(160);
   const claim = shared.data.get('rdJd.recent.v1')[0];
   assert.equal(claim.state, 'sending');
   claim.busyUntil = Date.now() - 1;
   const b = await page(t, sample, shared);
   await wait(30);
-  assert.equal(b.jd().textContent, 'Check JD');
-  await b.useJD();
+  assert.equal(b.rdt().textContent, 'Check RDT');
+  await b.useRDT();
   assert.equal(b.get('.primary').disabled, true);
   claim.until = Date.now() - 1;
   const c = await page(t, sample, shared);
-  assert.equal(c.jd().textContent, 'Send to JD');
+  assert.equal(c.rdt().textContent, 'Send to RDT');
   assert.deepEqual(shared.data.get('rdJd.recent.v1'), []);
   assert.equal(b.requests.length + c.requests.length, 0);
 });
 
-test('one batch sends only selected URLs and preserves distinct signatures and fragments', async t => {
+test('independent files become separate jobs preserving distinct signatures and fragments', async t => {
   const h = await page(t, sample.repeat(2) + sample.replace('opaque#part', 'other#part') + sample.replace('#part', '#different'));
-  await h.useJD();
+  await h.useRDT();
   h.click(h.get('.primary'));
-  await wait(160);
-  assert.equal(h.requests.length, 1);
-  assert.deepEqual(new URLSearchParams(h.requests[0].data).get('urls').split('\r\n'), [
-    'https://files.example/item?t=opaque#part',
-    'https://files.example/item?t=other#part',
-    'https://files.example/item?t=opaque#different'
-  ]);
-  h.respond(h.requests[0]);
+  for (const [n, tail] of ['opaque#part', 'other#part', 'opaque#different'].entries()) {
+    await wait(160);
+    assert.equal(h.requests.length, n + 1);
+    assert.equal(JSON.parse(h.requests[n].data).links, 'https://files.example/item?t=' + tail);
+    h.respond(h.requests[n]);
+  }
   await tick();
   assert.equal(h.get('.primary').disabled, true);
 });
@@ -644,7 +644,7 @@ test('archive paths: unrelated folders stay unchecked for both destinations and 
   h.w.confirm = message => { h.prompts.push(message); return false; };
   for (const local of [true, false]) {
     if (local) h.key('KeyS');
-    else await h.useJD();
+    else await h.useRDT();
     const checked = [...h.root.querySelectorAll('.row input:checked')];
     assert.equal(checked.length, 1, 'only the unrelated standalone file should be selected');
     assert.match(checked[0].closest('.row').textContent, /North Pier/);
@@ -653,12 +653,12 @@ test('archive paths: unrelated folders stay unchecked for both destinations and 
     assert.doesNotMatch(h.prompts.at(-1), /different folders/i);
     h.click(h.get('.bundle .primary'));
     assert.match(h.prompts.at(-1), /different folders/i);
-    assert.match(h.prompts.at(-1), local ? /locally/ : /JDownloader/);
+    assert.match(h.prompts.at(-1), local ? /locally/ : /RDT/);
     h.click(h.get('.bundle button'));
     assert.equal(h.root.querySelectorAll('.row input:checked').length, 2);
     h.click(h.get('footer .primary'));
     assert.match(h.prompts.at(-1), /different folders/i);
-    assert.match(h.prompts.at(-1), local ? /locally/ : /JDownloader/);
+    assert.match(h.prompts.at(-1), local ? /locally/ : /RDT/);
   }
   assert.equal(h.requests.length, 0);
   assert.equal(h.popups.length, 0);
@@ -679,7 +679,7 @@ test('archive paths: a late collision clears automatic picks but leaves delibera
   h.click(h.get('.bundle button'));
   assert.equal(checked(), 2);
   const target = h.get('.destination select');
-  target.value = 'jd';
+  target.value = 'rdt';
   target.dispatchEvent(new h.w.Event('change'));
   assert.equal(checked(), 2);
 });
@@ -687,13 +687,13 @@ test('archive paths: a late collision clears automatic picks but leaves delibera
 test('archive paths: matching parents ignore query and fragment differences and preserve signed URLs', async t => {
   const urls = [1, 2].map(n => 'https://files.example/set%2Fone/Archive.part' + n + '.rar?sig=A%2BB&n=' + n + '#v' + n);
   const h = await page(t, [urls[1], urls[0], urls[0]].map(url => '<a href="' + url + '">File</a>').join(''));
-  await h.useJD();
+  await h.useRDT();
   assert.equal(h.get('.bundle .warn'), null);
   assert.equal(h.root.querySelectorAll('.row input:checked').length, 2);
   h.click(h.get('footer .primary'));
   await wait(180);
   assert.equal(h.requests.length, 1);
-  assert.deepEqual(new URLSearchParams(h.requests[0].data).get('urls').split('\r\n'), urls);
+  assert.deepEqual(JSON.parse(h.requests[0].data).links.split('\r\n'), urls);
   h.respond(h.requests[0]);
   await tick();
 });
@@ -706,7 +706,7 @@ test('archive paths: per-file IDs keep one ordered bundle per mirror and a confi
     : 'https://two.example/view/X7AH48R31D9B' + n + '/Mix.part' + n + '.rar';
   const h = await page(t, ['one', 'two'].flatMap(host => [2, 1].map(n =>
     '<a href="' + path(host, n) + '">Mirror</a>')).join(''), shared);
-  await h.useJD();
+  await h.useRDT();
   assert.equal(h.root.querySelectorAll('.bundle').length, 2);
   assert.equal(h.root.querySelectorAll('.row input:checked').length, 0);
   h.get('.bar input').click();
@@ -721,7 +721,7 @@ test('archive paths: per-file IDs keep one ordered bundle per mirror and a confi
   assert.match(h.prompts.at(-1), /different folders/i);
   await wait(180);
   assert.equal(h.requests.length, 1);
-  assert.deepEqual(new URLSearchParams(h.requests[0].data).get('urls').split('\r\n'), [path('one', 1), path('one', 2)]);
+  assert.deepEqual(JSON.parse(h.requests[0].data).links.split('\r\n'), [path('one', 1), path('one', 2)]);
   h.respond(h.requests[0]);
   await tick();
 });
@@ -771,20 +771,20 @@ test('one-click host batch orders only its five parts across mirrored .rar.html 
   shared.data.set('rdHosts', ['one.example', 'two.example']);
   const h = await page(t, archive('one.example', [5,2,1,3,4,1], '.html') +
     archive('two.example', [1,2,3,4,5], ''), shared);
-  await h.useJD();
+  await h.useRDT();
   assert.equal(h.root.querySelectorAll('.bundle').length, 2);
   assert.equal(h.get('footer .primary').disabled, true, 'mirrors are opt-in');
   const [one, two] = h.root.querySelectorAll('.bundle');
   assert.match(one.textContent, /one.example · 5 parts/);
   assert.match(two.textContent, /two.example · 5 parts/);
   h.click(two.querySelector('button'));
-  assert.equal(h.get('footer .primary').textContent, 'Send 5 to JDownloader');
+  assert.equal(h.get('footer .primary').textContent, 'Send 5 to RDT');
   assert.ok([...h.root.querySelectorAll('.row input:checked')].every(input => input.closest('.row').textContent.includes('two.example')));
   h.click(h.get('.bundle .primary'));
   await wait(180);
   assert.equal(h.requests.length, 1);
   assert.match(h.prompts[0], /one.example/);
-  const urls = new URLSearchParams(h.requests[0].data).get('urls').split('\r\n');
+  const urls = JSON.parse(h.requests[0].data).links.split('\r\n');
   assert.deepEqual(urls, [1,2,3,4,5].map(n => 'https://one.example/file/id/Studio.Session.part' + n + '.rar.html'));
   h.respond(h.requests[0]);
   await tick();
@@ -795,7 +795,7 @@ test('gaps, repeated part numbers and unrelated archives stay separate on the sa
   const h = await page(t, archive('files.example', ['01','02','10'], '') +
     archive('files.example', [1,2], '', 'Other') +
     archive('files.example', [1,'01'], '', 'Ambiguous'));
-  await h.useJD();
+  await h.useRDT();
   const [partial, complete, ambiguous] = h.root.querySelectorAll('.bundle');
   assert.match(partial.textContent, /Missing 3, 4, 5/);
   assert.equal(partial.querySelector('.primary'), null);
@@ -804,7 +804,7 @@ test('gaps, repeated part numbers and unrelated archives stay separate on the sa
   assert.match(complete.textContent, /Other/);
   h.click(complete.querySelector('.primary'));
   await wait(170);
-  const values = new URLSearchParams(h.requests[0].data).get('urls');
+  const values = JSON.parse(h.requests[0].data).links;
   assert.match(values, /Other.part1.rar\r\n.*Other.part2.rar/);
   assert.doesNotMatch(values, /Studio|Ambiguous/);
   h.respond(h.requests[0]);
@@ -818,7 +818,7 @@ test('volume groups skip hidden links and warn when another mirror has more part
     [1,2,3].slice(0,host === 'one' ? 3 : 2).map(i =>
       '<a ' + (i === 2 ? 'hidden ' : '') + 'href="https://' + host + '.example/a.7z.00' + i + '">File</a>'
     ).join('')).join(''), shared);
-  await h.useJD();
+  await h.useRDT();
   const [a,b] = h.root.querySelectorAll('.bundle');
   assert.equal(a.querySelector('.primary').textContent, 'Send 2');
   assert.match(b.textContent, /Missing 3/);
@@ -827,7 +827,7 @@ test('volume groups skip hidden links and warn when another mirror has more part
   assert.equal(h.requests.length, 0);
 });
 
-test('local is the default and a single mirror uses one tab, ordered files and zero JD requests', async t => {
+test('local is the default and a single mirror uses one tab, ordered files and zero RDT requests', async t => {
   const shared = localStorageFixture(['one.example','two.example']);
   const h = await page(t, archive('one.example', [3,1,2], '.html') + archive('two.example', [1,2,3], ''), shared);
   h.key('KeyJ');
@@ -863,20 +863,20 @@ test('local is the default and a single mirror uses one tab, ordered files and z
   assert.equal(h.get('.bundle').querySelector('.primary'), null, 'no ordinary download action for a completed set');
   assert.equal(h.get('.bundle-actions').textContent, 'Download Again');
   assert.equal(h.get('.bundle:last-child .primary').textContent, 'Download 3');
-  await h.useJD();
+  await h.useRDT();
   assert.equal(h.get('.bundle .primary').textContent, 'Send 3');
 });
 
 test('switching destinations keeps the selected mirror and does not mix delivery states', async t => {
   const h = await page(t);
-  h.click(h.jd());
+  h.click(h.rdt());
   await wait(165);
   h.respond(h.requests[0]);
   await tick();
   h.key('KeyS');
   assert.equal(h.get('footer .primary').textContent, 'Download 1 locally');
   const select = h.get('.destination select');
-  select.value = 'jd';
+  select.value = 'rdt';
   select.dispatchEvent(new h.w.Event('change'));
   assert.equal(h.get('footer .primary').disabled, true);
 });
@@ -943,7 +943,7 @@ function localStorageFixture(hosts = ['files.example']) {
 }
 
 function protect(shared, url, { local = true, state = 'accepted', owner = 'previous' } = {}) {
-  const key = createHash('sha256').update((local ? 'local:' : '') + url).digest('hex');
+  const key = createHash('sha256').update((local ? 'local:' : 'rdt:') + url).digest('hex');
   const entry = { key, state, owner, until: Date.now() + 600000, busyUntil: Date.now() + 30000 };
   shared.data.set(ledgerKey, [...(shared.data.get(ledgerKey) || []).filter(e => e.key !== key), entry]);
   return entry;
@@ -1156,7 +1156,7 @@ test('Clear History after reload clears both destinations for page links only, p
   assert.equal(h.action('Clear History').disabled, true);
   assert.match(h.get('.row').textContent, /Active.*unlocking/);
   assert.equal(h.rd().textContent, 'Download');
-  assert.equal(h.jd().textContent, 'Send to JD');
+  assert.equal(h.rdt().textContent, 'Send to RDT');
   assert.equal(h.requests.length + h.popups.length, 0);
 });
 
@@ -1182,10 +1182,10 @@ test('Reset restores one part in Select links, keeping the other parts, mirror a
   assert.deepEqual([...h.root.querySelectorAll('.row input')].map(box => [box.checked, box.disabled]),
     [[false,false], [false,true], [false,true], [false,false]]);
   assert.equal(h.get('.bundle .primary').textContent, 'Download 1');
-  assert.equal(h.jd().textContent, '✓ Accepted');
+  assert.equal(h.rdt().textContent, '✓ Accepted');
   h.click(h.action('History'));
-  h.click(h.get('[aria-label^="Reset JDownloader"]'));
-  assert.equal(h.jd().textContent, 'Send to JD');
+  h.click(h.get('[aria-label^="Reset RDT"]'));
+  assert.equal(h.rdt().textContent, 'Send to RDT');
   assert.deepEqual(shared.data.get(ledgerKey), keep.slice(1));
   assert.equal(h.requests.length, 0);
 });
@@ -1220,7 +1220,7 @@ test('History clears in-page file results and releases a batch immediately witho
 test('History refuses stale confirmations and failed storage writes without losing results', async t => {
   const shared = storage();
   const h = await page(t, sample, shared);
-  h.click(h.jd());
+  h.click(h.rdt());
   await wait(165);
   h.respond(h.requests[0]);
   await tick();
@@ -1230,7 +1230,7 @@ test('History refuses stale confirmations and failed storage writes without losi
   h.w.GM_setValue = () => { throw new Error('storage failed'); };
   h.click(h.action('Reset'));
   assert.match(h.get('.inline').textContent, /could not reset/i);
-  assert.equal(h.jd().textContent, '✓ Accepted');
+  assert.equal(h.rdt().textContent, '✓ Accepted');
   assert.ok(h.action('Reset'));
   h.w.GM_setValue = save;
   h.w.confirm = () => {
@@ -1240,19 +1240,19 @@ test('History refuses stale confirmations and failed storage writes without losi
   h.click(h.action('Clear History'));
   assert.match(h.get('.inline').textContent, /request changed/i);
   assert.equal(shared.data.get(ledgerKey)[0].owner, 'newer');
-  assert.equal(h.jd().textContent, '✓ Accepted');
+  assert.equal(h.rdt().textContent, '✓ Accepted');
 });
 
 test('Reset works without Web Crypto and skips a pending request for the other destination', async t => {
   const h = await page(t, sample, storage(), { crypto: null });
-  h.click(h.jd());
+  h.click(h.rdt());
   h.respond(h.requests[0]);
   await tick();
   h.click(h.rd());
   h.key('KeyJ');
   h.click(h.action('History'));
   h.click(h.action('Clear History'));
-  assert.equal(h.jd().textContent, 'Send to JD');
+  assert.equal(h.rdt().textContent, 'Send to RDT');
   assert.equal(h.rd().disabled, true);
   assert.equal(h.shared.data.has(ledgerKey), false);
   assert.equal(h.action('Clear History').disabled, true);
@@ -1307,7 +1307,7 @@ test('Download Again repeats all 14 parts of one mirror in order, including the 
   assert.equal(shared.data.get(ledgerKey).length, 15);
   assert.ok(h.action('Download Again'), 'all parts already requested can be repeated together');
   assert.doesNotMatch(JSON.stringify([...shared.data]), /sig=|direct\.example/);
-  await h.useJD();
+  await h.useRDT();
   assert.equal(h.action('Download Again'), undefined);
   assert.equal(h.get('.bundle .primary').textContent, 'Send 13');
 });
@@ -1420,7 +1420,7 @@ test('a long local batch renews only its own active reservations and clears the 
 });
 
 const profileKey = 'rdJdLoader.profile.v1';
-const approved = { jdownloaderEndpoint: 'https://jd.invalid/add', authorizedHost: 'jd.invalid', excludedDomains: [] };
+const approved = { rdtBase: 'https://rdt.invalid/', authorizedHost: 'rdt.invalid', excludedDomains: [] };
 const blocked = { ...approved, excludedDomains: ['page.example'] };
 
 function liveStorage() {
@@ -1437,10 +1437,10 @@ test('live exclusions close the panel, stop controls and guard menus across tabs
   const b = await page(t, sample, shared, { script: loader });
   const oldButton = b.rd();
   b.key('KeyJ');
-  const answers = [approved.jdownloaderEndpoint, 'page.example'];
+  const answers = [approved.rdtBase, 'page.example'];
   a.w.prompt = () => answers.shift();
   a.w.alert = () => {};
-  a.menus.get('Configure JDownloader and exclusions')();
+  a.menus.get('Configure RDT and exclusions')();
   for (const h of [a, b]) {
     assert.equal(h.get('dialog').open, false);
     assert.ok(!h.rd() || h.rd().parentNode.hidden);
@@ -1519,11 +1519,11 @@ test('live exclusion during OAuth refresh keeps rotated credentials but prevents
   assert.equal(shared.data.get(ledgerKey).length, 0);
 });
 
-test('live endpoint change during reservation never reroutes a JD send or marks it uncertain', async t => {
+test('live endpoint change during reservation never reroutes a RDT send or marks it uncertain', async t => {
   const shared = liveStorage();
   const h = await page(t, sample, shared, { script: loader });
-  h.click(h.jd());
-  shared.data.set(profileKey, { ...approved, jdownloaderEndpoint: 'https://jd.invalid/changed' });
+  h.click(h.rdt());
+  shared.data.set(profileKey, { ...approved, rdtBase: 'https://rdt.invalid/changed/' });
   await wait(170);
   assert.equal(h.requests.length, 0);
   assert.equal(shared.data.get(ledgerKey)?.length || 0, 0);
@@ -1535,10 +1535,10 @@ test('live endpoint change during reservation never reroutes a JD send or marks 
   assert.equal(h.popups[0].document.querySelectorAll('a').length, 2);
 });
 
-test('live exclusion after JD dispatch keeps the actual delivery result and does not retry', async t => {
+test('live exclusion after RDT dispatch keeps the actual delivery result and does not retry', async t => {
   const shared = liveStorage();
   const h = await page(t, sample, shared, { script: loader });
-  h.click(h.jd());
+  h.click(h.rdt());
   await wait(170);
   assert.equal(h.requests.length, 1);
   shared.data.set(profileKey, blocked);
@@ -1547,7 +1547,7 @@ test('live exclusion after JD dispatch keeps the actual delivery result and does
   await tick();
   assert.equal(h.requests.length, 1);
   assert.deepEqual(shared.data.get(ledgerKey).map(e => e.state), ['accepted']);
-  assert.ok(!h.jd() || h.jd().parentNode.hidden);
+  assert.ok(!h.rdt() || h.rdt().parentNode.hidden);
 });
 
 test('live re-enable during refresh cannot revive the original unlock', async t => {
@@ -1600,7 +1600,7 @@ test('live endpoint edits and unrelated exclusions leave a local batch in progre
   h.key('KeyJ');
   h.click(h.action('Download 2'));
   await wait(175);
-  shared.data.set(profileKey, { ...approved, jdownloaderEndpoint: 'https://jd.invalid/new', excludedDomains: ['another.example'] });
+  shared.data.set(profileKey, { ...approved, rdtBase: 'https://rdt.invalid/new/', excludedDomains: ['another.example'] });
   h.w.dispatchEvent(new h.w.Event('focus'));
   for (const n of [1, 2]) {
     h.respond(h.requests[n-1], JSON.stringify({download: 'https://direct.example/' + n}));
@@ -1616,14 +1616,14 @@ test('live endpoint edits and unrelated exclusions leave a local batch in progre
 test('live exclusion suppresses a late status alert containing the private hostname', async t => {
   const shared = liveStorage();
   const h = await page(t, sample, shared, { script: loader });
-  const status = h.menus.get('Show status and test JDownloader endpoint');
+  const status = h.menus.get('Show status and test RDT endpoint');
   const pending = status();
   assert.equal(h.requests.length, 1);
   shared.data.set(profileKey, blocked);
   h.respond(h.requests[0]);
   await pending;
   // The fixture treats any alert as a failure, including after an endpoint edit.
-  shared.data.set(profileKey, { ...approved, jdownloaderEndpoint: 'https://jd.invalid/other' });
+  shared.data.set(profileKey, { ...approved, rdtBase: 'https://rdt.invalid/other/' });
   await status();
   assert.equal(h.requests.length, 1);
 });
@@ -2003,4 +2003,112 @@ test('a burst of protected links schedules a single list rebuild', async t => {
   await wait(40);
   assert.equal(renders, 1);
   assert.equal(h.get('footer .primary').disabled, true);
+});
+
+test('a legacy profile keeps local downloads and exclusions without trusting its retired URL', async t => {
+  const shared = liveStorage();
+  const legacy = { jdownloaderEndpoint: 'https://old.invalid/flash/add', authorizedHost: 'old.invalid', excludedDomains: ['blocked.invalid'] };
+  shared.data.set(profileKey, legacy);
+  const h = await page(t, sample, shared, { script: loader });
+  assert.equal(h.rdt().hidden, true);
+  assert.equal(h.menus.has('Send all supported page links to RDT'), false);
+  h.key('KeyJ');
+  h.click(h.action('Settings'));
+  assert.match(h.root.textContent, /Local downloads only/);
+  const defaults = [];
+  h.w.alert = () => {};
+  h.w.prompt = (label, current) => {
+    defaults.push(current);
+    return defaults.length === 1 ? 'https://rdt.invalid' : current;
+  };
+  h.click(h.action('Configure RDT'));
+  assert.deepEqual(defaults, ['', 'blocked.invalid']);
+  assert.deepEqual(shared.data.get(profileKey), { ...approved, excludedDomains: legacy.excludedDomains });
+  assert.equal(h.requests.length, 0);
+  h.click(h.rd());
+  await wait(170);
+  assert.match(h.requests[0].url, /unrestrict\/link/);
+  const next = await page(t, sample, shared, { script: loader });
+  assert.equal(next.rdt().hidden, false);
+  assert.equal(next.rdt().textContent, 'Send to RDT');
+  assert.equal(next.requests.length, 0);
+});
+
+test('a changed second release cannot be submitted after the first was accepted', async t => {
+  const h = await page(t, archive('files.example', [2,1], '') + sample);
+  await h.useRDT();
+  h.click(h.get('footer .primary'));
+  await wait(170);
+  assert.equal(JSON.parse(h.requests[0].data).links.split('\r\n').length, 2);
+  h.d.querySelector('a[href*="opaque"]').href = 'https://files.example/changed';
+  h.respond(h.requests[0]);
+  await wait(200);
+  assert.equal(h.requests.length, 1);
+  assert.deepEqual(h.shared.data.get(ledgerKey).map(e => e.state), ['accepted', 'accepted']);
+});
+
+test('two selected hosts create independent jobs and a rejection stops remaining work', async t => {
+  const shared = storage();
+  shared.data.set('rdHosts', ['files.example', 'two.example', 'third.example']);
+  const h = await page(t, sample + sample.replace('files.', 'two.') + sample.replace('files.', 'third.'), shared);
+  await h.useRDT();
+  h.click(h.get('footer .primary'));
+  await wait(170);
+  assert.equal(JSON.parse(h.requests[0].data).links, 'https://files.example/item?t=opaque#part');
+  h.respond(h.requests[0]);
+  await wait(170);
+  assert.equal(JSON.parse(h.requests[1].data).links, 'https://two.example/item?t=opaque#part');
+  h.requests[1].onload({ status: 403, responseText: 'private-error' });
+  await wait(160);
+  assert.equal(h.requests.length, 2);
+  assert.deepEqual([...h.d.querySelectorAll(controls + ' button:last-child')].map(b => b.textContent),
+    ['✓ Accepted', 'Retry RDT', 'Send to RDT']);
+  assert.doesNotMatch(h.root.textContent, /private-error/);
+});
+
+test('a stale or signed-out version probe cannot imply RDT is ready', async t => {
+  const h = await page(t);
+  h.key('KeyJ');
+  h.click(h.action('Settings'));
+  for (const [status, responseText, expected] of [
+    [200, '{"version":"2.0.146.0"}', /require RDT/],
+    [200, '<html>sign in</html>', /Unexpected/],
+    [403, 'secret', /Sign in to RDT/]
+  ]) {
+    h.click(h.action('Test connection'));
+    const request = h.requests.at(-1);
+    assert.equal(request.method, 'GET');
+    assert.equal(request.data, undefined);
+    request.onload({status, responseText});
+    await tick();
+    assert.match(h.get('section').textContent, expected);
+    assert.doesNotMatch(h.get('section').textContent, /secret|Connected ·/);
+  }
+});
+
+test('ambiguous replies including duplicate jobs are protected against silent resubmission', async t => {
+  for (const reply of [
+    {status: 200, responseText: 'success'},
+    {status: 200, responseText: '{"torrentId":"00000000-0000-0000-0000-000000000000"}'},
+    {status: 200, responseText: jobResponse, finalUrl: 'https://rdt.example/login'},
+    {status: 400, responseText: 'These links were already added'},
+    {status: 400, responseText: 'private server error'}
+  ]) {
+    const h = await page(t, sample, storage(), {crypto: null});
+    h.click(h.rdt());
+    h.requests[0].onload(reply);
+    await tick();
+    assert.equal(h.rdt().textContent, 'Check RDT');
+    assert.doesNotMatch(h.root.textContent, /private server error/);
+  }
+});
+
+test('URLs the RDT text parser would silently truncate are never posted', async t => {
+  for (const suffix of ["'name", ')', ']', '.', ';', ',']) {
+    const h = await page(t, sample.replace('#part', '#part' + suffix), storage(), {crypto: null});
+    h.click(h.rdt());
+    await tick();
+    assert.equal(h.requests.length, 0);
+    assert.match(h.root.textContent, /would change/);
+  }
 });

@@ -1,5 +1,7 @@
 'use strict';
 
+const jobResponse = JSON.stringify({torrentId: '84e5f228-4e67-45cd-befb-0e95dbc342c6'});
+const versionResponse = JSON.stringify({version: '2.0.147.0'});
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -121,7 +123,7 @@ function assertControls(link) {
   assert.equal(container.dataset.rdJdControls, 'true');
   assert.equal(container.children.length, 2);
   assert.match(container.children[0].attributes.get('aria-label'), /Real-Debrid|unlocked files/);
-  assert.match(container.children[1].attributes.get('aria-label'), /JDownloader/);
+  assert.match(container.children[1].attributes.get('aria-label'), /RDT/);
   for (const button of container.children) {
     assert.equal(button.type, 'button');
     assert.equal(typeof button.listeners.get('click'), 'function');
@@ -245,7 +247,7 @@ function createHarness(options = {}) {
     },
     console: Object.fromEntries(['error', 'info', 'warn'].map(level => [level, (...args) => logs.push(args.map(String))])),
     RD_JD_CONFIG: {
-      jdownloaderEndpoint: 'https://jdownloader.example.com/flash/add',
+      rdtBase: 'https://rdt.example.com/',
       excludedDomains: []
     },
     GM_getValue(key, defaultValue) {
@@ -520,7 +522,7 @@ test('automatic supported-host callers share pending discovery and stale cleanup
         storage: { rdHosts: [], rdHostsUpdated: 0 }, confirmResult: false,
         links: [createAnchorWrapper('https://new.example/file')]
       });
-      const sendAll = h.menuCommands.get('Send all supported page links to JDownloader');
+      const sendAll = h.menuCommands.get('Send all supported page links to RDT');
       sendAll();
       await settle();
       assert.equal(h.requests.length, 1, 'bulk send should share startup discovery');
@@ -1112,7 +1114,7 @@ test('bulk command without the panel warns about parts from different folders be
     createAnchorWrapper('https://files.example/b/Archive.part2.rar')
   ] });
   await settle();
-  harness.menuCommands.get('Send all supported page links to JDownloader')();
+  harness.menuCommands.get('Send all supported page links to RDT')();
   await settle();
   assert.match(harness.confirmations[0], /different folders/i);
   assert.equal(harness.requests.length, 0);
@@ -1126,28 +1128,29 @@ test('bulk command deduplicates supported links and sends them in one POST', asy
   ] });
   await settle();
 
-  harness.menuCommands.get('Send all supported page links to JDownloader')();
-  const request = await pendingRequest(harness, '/flash/add');
+  harness.menuCommands.get('Send all supported page links to RDT')();
+  const request = await pendingRequest(harness, '/Api/Torrents/UploadDdlLinks');
 
   assert.equal(harness.confirmations.length, 1);
   assert.match(harness.confirmations[0], /1 unique supported link/);
   assert.equal(harness.requests.length, 1);
   assert.equal(request.method, 'POST');
-  const body = new URLSearchParams(request.data);
-  assert.equal(body.get('source'), 'Tampermonkey');
-  assert.equal(body.get('urls'), 'https://files.example/a');
-  request.onload({ status: 200, statusText: 'OK', responseText: 'success', finalUrl: request.url });
+  assert.equal(request.headers['Content-Type'], 'application/json');
+  assert.deepEqual(JSON.parse(request.data), {
+    links: 'https://files.example/a', torrent: { category: 'manual-ddl', downloadRetryAttempts: 3 }
+  });
+  request.onload({ status: 200, statusText: 'OK', responseText: jobResponse, finalUrl: request.url });
   await settle();
-  assert.match(harness.alerts.at(-1), /accepted.*HTTP 200.*success/i);
+  assert.match(harness.alerts.at(-1), /RDT accepted 1 link/i);
 });
 
 for (const [name, response, expectedError] of [
-  ['JDownloader HTTP failures are reported instead of showing success',
+  ['RDT HTTP failures are reported instead of showing success',
     { status: 503, statusText: 'Service Unavailable', responseText: '' }, /HTTP 503/],
-  ['JDownloader interface-level failure is rejected even with HTTP 200',
-    { status: 200, statusText: 'OK', responseText: 'failed' }, /did not accept/i],
-  ['cross-origin authentication redirects are not treated as JDownloader success',
-    { status: 200, statusText: 'OK', responseText: '<html>Sign in</html>', finalUrl: 'https://login.example.com/' }, /redirected away/i]
+  ['RDT interface-level failure is rejected even with HTTP 200',
+    { status: 200, statusText: 'OK', responseText: 'failed' }, /did not confirm/i],
+  ['cross-origin authentication redirects are not treated as RDT success',
+    { status: 200, statusText: 'OK', responseText: '<html>Sign in</html>', finalUrl: 'https://login.example.com/' }, /redirected/i]
 ]) {
   test(name, async () => {
     const harness = createHarness();
@@ -1156,8 +1159,8 @@ for (const [name, response, expectedError] of [
     harness.document.links = [link];
     harness.observations[0].callback([{ type: 'attributes', target: link }]);
 
-    harness.menuCommands.get('Send all supported page links to JDownloader')();
-    const request = await pendingRequest(harness, '/flash/add');
+    harness.menuCommands.get('Send all supported page links to RDT')();
+    const request = await pendingRequest(harness, '/Api/Torrents/UploadDdlLinks');
     request.onload({ finalUrl: request.url, ...response });
     await settle();
 
@@ -1180,21 +1183,20 @@ test('status command reports state without revealing stored OAuth values', async
   });
   await settle();
 
-  harness.menuCommands.get('Show status and test JDownloader endpoint')();
-  const request = await pendingRequest(harness, '/flash/add');
-  request.onload({ status: 200, statusText: 'OK', responseText: 'failed', finalUrl: request.url });
+  harness.menuCommands.get('Show status and test RDT endpoint')();
+  const request = await pendingRequest(harness, '/Api/Settings/Version');
+  request.onload({status: 200, responseText: versionResponse, finalUrl: request.url});
   await settle();
 
   const report = harness.alerts.at(-1);
   assert.match(report, /Real-Debrid OAuth: connected/);
   assert.match(report, /Supported-host cache: fresh \(1 hosts/);
-  assert.match(report, /JDownloader endpoint hostname: jdownloader\.example\.com/);
-  assert.match(report, /interface reachable \(HTTP 200; failed\)/);
+  assert.match(report, /RDT connected · 2\.0\.147\.0/);
+  assert.doesNotMatch(report, /rdt\.example\.com/);
   assert.doesNotMatch(report, new RegExp(secret));
   assert.doesNotMatch(report, new RegExp(token));
-  const body = new URLSearchParams(request.data);
-  assert.equal(body.get('urls'), '');
-  assert.equal(body.get('source'), 'Tampermonkey status check');
+  assert.equal(request.method, 'GET');
+  assert.equal(request.data, undefined);
 });
 
 test('mutation batching prunes a pending child when its parent is also pending', async () => {
@@ -1396,7 +1398,7 @@ test('moving an anchor reuses its active controls and preserves request completi
   assert.equal(button.disabled, true);
   assert.equal(button.textContent, 'Sending…');
 
-  h.requests[0].onload({ status: 200, responseText: 'success', finalUrl: h.requests[0].url });
+  h.requests[0].onload({ status: 200, responseText: jobResponse, finalUrl: h.requests[0].url });
   await settle();
   assert.equal(button.textContent, '✓ Accepted');
   assert.equal(h.timers.length, 0, 'the accepted status stays visible');
@@ -1510,7 +1512,7 @@ test('pending removal uses current URL and controls after href changes', async (
   h.flush();
   assert.equal(h.link.nextSibling, replacement, 'old cleanup must not remove current controls');
   click(replacement.children[1]);
-  assert.equal(new URLSearchParams(h.requests[0].data).get('urls'), h.link.href);
+  assert.equal(JSON.parse(h.requests[0].data).links, h.link.href);
 
   h.link.remove();
   h.childList([], [h.link]);
@@ -1743,7 +1745,7 @@ test('new tabs consume the atomic cache and a pending or abandoned tab cannot bl
   await settle();
   assertControls(link);
   assert.equal(second.requests.length, 0);
-  second.menuCommands.get('Send all supported page links to JDownloader')();
+  second.menuCommands.get('Send all supported page links to RDT')();
   await settle();
   assert.match(second.confirmations.at(-1), /1 unique supported link/);
   // Leave one tab's request pending indefinitely, as if the tab closed.

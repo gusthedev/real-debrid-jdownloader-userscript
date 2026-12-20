@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader
 // @namespace    https://tampermonkey.net/
-// @version      1.3.4
+// @version      1.4.0
 // @updateURL    https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js
-// @description  Loads the shared Real-Debrid/JDownloader script with private local configuration.
+// @description  Loads the shared Real-Debrid/RDT-Client script with private local configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
 // @exclude      *://*.mdblist.com/*
@@ -62,26 +62,39 @@
   }
 
   function endpoint(input) {
-    if (typeof input !== 'string' || !/^https?:\/\/[^/%]+\//i.test(input) ||
+    if (typeof input !== 'string' || !/^https?:\/\/[^/%]+(?:\/|$)/i.test(input) ||
         /[\s\\?#@\x00-\x1f\x7f]/.test(input)) return null;
     try {
       const url = new URL(input);
       const host = url.hostname;
-      if (!host || url.username || url.password || url.pathname === '/' ||
+      if (!host || url.username || url.password ||
           (domain(host) !== host && !host.startsWith('[')) ||
-          host === 'jdownloader.example.com' ||
           ['api.github.com', 'api.real-debrid.com'].some(d => host === d || host.endsWith('.' + d))) return null;
       return url;
     } catch { return null; }
   }
 
+  function rdtEndpoint(input) {
+    const url = endpoint(input);
+    if (!url || /\/(?:flash\/add|api(?:\/.*)?)\/*$/i.test(url.pathname)) return null;
+    if (!url.pathname.endsWith('/')) url.pathname += '/';
+    return url;
+  }
+
   function readProfile() {
     const saved = GM_getValue(PROFILE_KEY, null);
-    const url = endpoint(saved?.jdownloaderEndpoint);
-    if (!url || url.hostname !== saved.authorizedHost || !Array.isArray(saved.excludedDomains)) return null;
-    const excludedDomains = saved.excludedDomains.map(domain);
+    if (!Array.isArray(saved?.excludedDomains)) return null;
+    const excludedDomains = Object.freeze(saved.excludedDomains.map(domain));
     if (excludedDomains.includes('')) return null;
-    return Object.freeze({ jdownloaderEndpoint: url.href, excludedDomains: Object.freeze(excludedDomains) });
+    // A pre-1.4 address authorizes no RDT requests. Retain its private exclusions.
+    const legacy = saved.rdtBase === undefined;
+    const address = legacy ? saved.jdownloaderEndpoint : saved.rdtBase;
+    if (!legacy && address === '' && saved.authorizedHost === '') {
+      return Object.freeze({ rdtBase: '', excludedDomains });
+    }
+    const url = legacy ? endpoint(address) : rdtEndpoint(address);
+    if (!url || url.hostname !== saved.authorizedHost || (legacy && url.pathname === '/')) return null;
+    return Object.freeze({ rdtBase: legacy ? '' : url.href, excludedDomains });
   }
 
   const initial = readProfile();
@@ -93,32 +106,35 @@
     return current && !excluded(current) ? current : null;
   }
 
-  GM_registerMenuCommand('Configure JDownloader and exclusions', () => {
+  function configure() {
     const existing = readProfile();
     if (existing && excluded(existing)) return;
-    const input = window.prompt('Full JDownloader HTTP(S) address including the add path. No credentials, query or fragment.',
-      existing?.jdownloaderEndpoint || '');
+    const input = window.prompt('RDT-Client base URL including any subfolder. Leave blank for local downloads only.',
+      existing?.rdtBase || '');
     if (input === null) return;
-    const url = endpoint(input.trim());
-    if (!url) return notifyManual('Invalid JDownloader endpoint. Nothing saved.');
+    const url = rdtEndpoint(input.trim());
+    if (input.trim() && !url) return notifyManual('Invalid RDT base URL. Nothing saved.');
     const skip = window.prompt('Exclude these domains and their subdomains (comma-separated, optional)',
       existing?.excludedDomains.join(', ') || '');
     if (skip === null) return;
     const excludedDomains = skip.trim() ? [...new Set(skip.split(',').map(domain))] : [];
     if (excludedDomains.includes('')) return notifyManual('Use domain names without URLs or wildcards. Nothing saved.');
-    if (!window.confirm('Authorize JDownloader submissions to ' + url.href + '?\n' +
-        'Allow only ' + url.hostname + ' in Tampermonkey.')) return;
+    if (!window.confirm(url ? 'Authorize RDT requests to ' + url.href + ' using your browser session?\n' +
+        'Allow only ' + url.hostname + ' in Tampermonkey.' +
+        (url.protocol === 'http:' ? '\nHTTP is unencrypted. Use only on a trusted network.' : '')
+        : 'Use local downloads only?')) return;
     if (JSON.stringify(existing) !== JSON.stringify(readProfile())) {
       return notifyManual('Settings changed in another tab. Reopen configuration to review them.');
     }
-    GM_setValue(PROFILE_KEY, { jdownloaderEndpoint: url.href, authorizedHost: url.hostname, excludedDomains });
+    GM_setValue(PROFILE_KEY, { rdtBase: url?.href || '', authorizedHost: url?.hostname || '', excludedDomains });
     if (initial) reconcileProfile();
-    notifyManual('Settings saved. Reload after first setup or a change to the JDownloader address. Exclusions apply to new requests.');
-  });
+    notifyManual('Settings saved. Reload after first setup or a change to the RDT address. Exclusions apply to new requests.');
+  }
+  GM_registerMenuCommand('Configure RDT and exclusions', configure);
   // Missing, corrupt or unapproved profiles never execute cached code or make a request.
   if (!initial) return;
 
-  // Bind JD to the profile approved at actual startup. An existing operation
+  // Bind RDT to the profile approved at actual startup. An existing operation
   // must never silently move to a newly configured destination.
   let profile;
   let accessChanged;
@@ -144,13 +160,15 @@
     if (destination.origin === 'https://api.real-debrid.com' && !destination.username && !destination.password) {
       return GM_xmlhttpRequest(request);
     }
-    if (request.method !== 'POST' || request.url !== profile.jdownloaderEndpoint ||
-        current.jdownloaderEndpoint !== request.url ||
-        Object.keys(request.headers || {}).some(name => name.toLowerCase() === 'authorization')) {
+    const base = profile.rdtBase;
+    const route = request.method === 'POST' ? 'Api/Torrents/UploadDdlLinks' :
+      request.method === 'GET' ? 'Api/Settings/Version' : '';
+    if (!base || current.rdtBase !== base || !route || request.url !== base + route ||
+        Object.keys(request.headers || {}).some(name => !['accept', 'content-type'].includes(name.toLowerCase()))) {
       request.onerror?.();
       return;
     }
-    return GM_xmlhttpRequest({ ...request, redirect: 'error' });
+    return GM_xmlhttpRequest({ ...request, redirect: 'error', nocache: true });
   }
 
   // Resolve main through the Contents API instead of the raw-content edge cache.
@@ -215,7 +233,9 @@
     getStatus,
     fetchLoaderVersion,
     isAllowed: () => Boolean(allowedProfile()),
-    canSendToJD: () => Boolean(profile && allowedProfile()?.jdownloaderEndpoint === profile.jdownloaderEndpoint),
+    configure,
+    canSendToJD: () => false, // Block the retired transport even in a pre-8 offline core.
+    canSendToRDT: () => Boolean(profile?.rdtBase && allowedProfile()?.rdtBase === profile.rdtBase),
     onAccessChange(callback) { accessChanged = callback; },
     onStatusChange(callback) { refreshSettings = callback; }
   });
@@ -278,7 +298,7 @@
     if (source === '') return null;
     const core = validateCore(source);
     if (!core) {
-      console.warn('[RD + JD loader] Discarded an invalid cached shared core.');
+      console.warn('[RD + RDT loader] Discarded an invalid cached shared core.');
       discardCore(source);
     }
     return core;
@@ -295,18 +315,20 @@
     if (!current) return;
     // Bind before execution. Even a partial startup may install menus and observers.
     profile = current;
-    globalThis.RD_JD_CONFIG = profile;
+    // A cached 7.x core requires a syntactically valid address even for local downloads.
+    globalThis.RD_JD_CONFIG = core.source.includes('loaderConfig.jdownloaderEndpoint')
+      ? Object.freeze({ ...profile, jdownloaderEndpoint: 'https://disabled.invalid/' }) : profile;
     try {
       runCore(core.source, coreRequest, coreMenu);
     } catch (error) {
       discardCore(core.source, true);
-      console.error('[RD + JD loader] Could not start the shared script. Check for updates and reload.', error);
+      console.error('[RD + RDT loader] Could not start the shared script. Check for updates and reload.', error);
       return false;
     }
   }
 
   function notifyManual(message) {
-    window.alert(`[RD + JD loader] ${message}`);
+    window.alert(`[RD + RDT loader] ${message}`);
   }
 
   function due(core) {
@@ -367,7 +389,7 @@
       if (activeOwner() !== owner) return;
       GM_deleteValue(STORAGE.lease);
       const suffix = cached ? ' The cached core was kept.' : '';
-      console.warn(`[RD + JD loader] ${message}${suffix}`, error || '');
+      console.warn(`[RD + RDT loader] ${message}${suffix}`, error || '');
       if (manual) notifyManual(`${message}${suffix}`);
     }
 
@@ -412,7 +434,7 @@
               ? `Shared core ${version} was saved. Reload the page to use it.`
               : `The shared core is current (${version}).`);
           } else if (changed && previousSource) {
-            console.info(`[RD + JD loader] Shared core ${version} cached for the next page load.`);
+            console.info(`[RD + RDT loader] Shared core ${version} cached for the next page load.`);
           }
         },
         onerror(error) {
