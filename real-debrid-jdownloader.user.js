@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      8.0.1
+// @version      8.0.2
 // @description  Adds Real-Debrid OAuth and verified RDT controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '8.0.1';
+  const CORE_VERSION = '8.0.2';
   const loader = globalThis.RD_JD_LOADER;
   // Tampermonkey runs the loader, which evaluates this core in the same scope.
   const scriptInfo = () => typeof GM_info !== 'undefined' && GM_info?.script;
@@ -213,13 +213,13 @@
   }
 
   // Use the RDT browser session. Never send an RD token or display a server error body.
-  function requestRDT(urls, stillValid) {
+  function requestRDT(urls, stillValid, send = GM_xmlhttpRequest) {
     const probe = urls === undefined;
     const url = rdtBase + (probe ? 'Api/Settings/Version' : 'Api/Torrents/UploadDdlLinks');
     return new Promise((resolve, reject) => {
       const fail = (message, rejected = false) => reject(new RequestError(message, 0, rejected ? 'rejected' : null));
       if (!canUseRDT()) return fail(setupHint, true);
-      GM_xmlhttpRequest({
+      send({
         method: probe ? 'GET' : 'POST', url, redirect: 'error', nocache: true,
         headers: probe ? { Accept: 'application/json' } : { Accept: 'application/json', 'Content-Type': 'application/json' },
         ...(probe ? {} : { data: JSON.stringify({
@@ -1021,6 +1021,7 @@
       updateGroup(group, false);
     }
     refreshPanel();
+    const relay = jobs.length > 1 ? loader?.createRDTBatch?.() : null;
     let accepted = 0;
     try {
       for (const job of jobs) {
@@ -1036,7 +1037,7 @@
           result = 'unknown';
           try {
             await requestRDT(job.map(group => group.url),
-              () => canSend() && ownsClaim(claim) && job.every(matches));
+              () => canSend() && ownsClaim(claim) && job.every(matches), relay?.request);
             result = 'accepted';
             accepted += job.length;
           } catch (error) {
@@ -1059,6 +1060,7 @@
     } catch {
       notify('Batch stopped. Review History and RDT before retrying.', undefined, true);
     } finally {
+      relay?.close();
       for (const group of batch) {
         group.pending = false;
         updateGroup(group, false);
