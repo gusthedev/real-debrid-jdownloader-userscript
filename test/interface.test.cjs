@@ -32,9 +32,9 @@ function holdDelay(h, delay) {
   };
 }
 
-async function page(t, markup = sample, shared = storage(), { crypto = webcrypto, script = source, info } = {}) {
+async function page(t, markup = sample, shared = storage(), { crypto = webcrypto, script = source, info, url = 'https://page.example/library', prepare } = {}) {
   const dom = new JSDOM('<main>' + markup + '</main>', {
-    url: 'https://page.example/library', runScripts: 'outside-only', pretendToBeVisual: true
+    url, runScripts: 'outside-only', pretendToBeVisual: true
   });
   const w = dom.window;
   const d = w.document;
@@ -96,6 +96,7 @@ async function page(t, markup = sample, shared = storage(), { crypto = webcrypto
     assert.deepEqual(errors, []);
   });
   if (info) w.GM_info = info;
+  prepare?.(w);
   w.eval(script);
   await tick();
   const get = s => root.querySelector(s);
@@ -2111,4 +2112,123 @@ test('URLs the RDT text parser would silently truncate are never posted', async 
     assert.equal(h.requests.length, 0);
     assert.match(h.root.textContent, /would change/);
   }
+});
+
+function safariRelay(t, { reply, stall = false } = {}) {
+  const shared = liveStorage();
+  const windows = [], saved = new Map(), calls = [];
+  const options = { script: loader, prepare(w) {
+    Object.defineProperty(w.navigator, 'userAgent', { value: 'Version/26.1 Safari/605.1.15' });
+    w.GM_openInTab = (url, opts) => {
+      assert.equal(opts.active, false);
+      const tab = { url, close() { this.closed = true; this.onclose?.(); } };
+      windows.push(tab);
+      return tab;
+    };
+    w.GM_saveTab = (data, cb) => {
+      saved.set(w, structuredClone(data));
+      if (stall && cb) windows.at(-1).resume = cb;
+      else cb?.();
+    };
+    w.GM_getTabs = cb => cb(Object.fromEntries([...saved.values()].entries()));
+    w.fetch = async (url, init) => {
+      calls.push({ url, init });
+      return reply ?? { status: 200, text: async () => init.method === 'GET' ? versionResponse : jobResponse };
+    };
+  }};
+  const open = url => page(t, sample, shared, { ...options, url });
+  return { shared, windows, saved, calls, open, visit: () => open(windows.at(-1).url) };
+}
+
+test('Safari uses a private one-shot tab for protected version and delivery without exposing the links', async t => {
+  const r = safariRelay(t);
+  const h = await r.open();
+  h.key('KeyJ');
+  h.click(h.action('Settings'));
+  assert.match(h.root.textContent, /Safari tab/);
+  assert.equal(r.windows.length, 0);
+  h.click(h.action('Test connection'));
+  assert.match(r.windows[0].url, /^https:\/\/rdt\.invalid\/#rdt-[a-f0-9-]{36}$/);
+  const worker = await r.visit();
+  assert.equal(worker.root, undefined);
+  assert.equal(worker.menus.size, 0);
+  assert.equal(r.calls[0].url, approved.rdtBase + 'Api/Settings/Version');
+  assert.equal(r.calls[0].init.method, 'GET');
+  assert.equal(r.calls[0].init.body, undefined);
+  assert.equal(r.windows[0].closed, true);
+  assert.match(h.root.textContent, /Connected · 2\.0\.147\.0/);
+  h.click(h.rdt());
+  await wait(175);
+  assert.equal(r.windows.length, 2);
+  assert.notEqual(r.windows[1].url, r.windows[0].url);
+  await r.visit();
+  const {url, init} = r.calls[1];
+  assert.equal(url, approved.rdtBase + 'Api/Torrents/UploadDdlLinks');
+  assert.equal(init.mode, 'same-origin');
+  assert.equal(init.credentials, 'same-origin');
+  assert.equal(init.redirect, 'error');
+  assert.equal(init.referrerPolicy, 'no-referrer');
+  assert.deepEqual(JSON.parse(init.body), {
+    links: 'https://files.example/item?t=opaque#part', torrent: {category:'manual-ddl',downloadRetryAttempts:3}
+  });
+  assert.equal(r.windows[1].closed, true);
+  assert.deepEqual(r.saved.get(h.w), {});
+  assert.doesNotMatch(JSON.stringify([r.windows, r.shared.data.get('rdJdLoader.rdtSignal.v1')]), /opaque|files\.example|oauth/i);
+  assert.equal(h.rdt().textContent, '✓ Accepted');
+  assert.equal(h.requests.length, 0);
+  await r.visit();
+  assert.equal(r.calls.length, 2, 'reopening the fragment cannot replay a submission');
+});
+
+test('Safari cancels a changed link, exclusion or server while the background tab is opening', async t => {
+  for (const action of ['link', 'server', 'excluded', 'pagehide']) {
+    const r = safariRelay(t, {stall:true});
+    const h = await r.open();
+    h.click(h.rdt());
+    await wait(175);
+    await r.visit();
+    if (action === 'link') h.d.querySelector('a').href = 'https://files.example/changed';
+    if (action === 'server') r.shared.data.set(profileKey, {...approved, rdtBase:'https://rdt.invalid/new/'});
+    if (action === 'excluded') r.shared.data.set(profileKey, blocked);
+    if (action === 'pagehide') h.w.dispatchEvent(new h.w.Event('pagehide'));
+    r.windows[0].resume();
+    await tick();
+    assert.equal(r.calls.length, 0);
+    assert.equal(r.windows[0].closed, true);
+    assert.deepEqual(r.saved.get(h.w), {});
+  }
+});
+
+test('Safari ignores unrelated tabs and untrusted messages and handles a closed tab without sending', async t => {
+  const r = safariRelay(t);
+  const h = await r.open();
+  h.click(h.rdt());
+  await wait(175);
+  const tab = r.windows[0];
+  for (const address of [approved.rdtBase, approved.rdtBase + 'add' + new URL(tab.url).hash,
+    approved.rdtBase + '?other' + new URL(tab.url).hash]) {
+    const admin = await r.open(address);
+    assert.equal(admin.menus.size, 0);
+    assert.equal(admin.rd(), null);
+  }
+  h.w.dispatchEvent(new h.w.MessageEvent('message', {data:{step:'ready',id:tab.url.split('#rdt-')[1]}}));
+  assert.equal(r.saved.size, 0);
+  r.shared.data.set(profileKey, {...approved, excludedDomains:['rdt.invalid']});
+  await r.visit();
+  assert.equal(r.calls.length, 0);
+  tab.close();
+  await tick();
+  assert.equal(h.rdt().textContent, 'Retry RDT');
+  assert.equal(h.requests.length, 0);
+});
+
+test('Safari keeps ambiguous writes protected and redacts RDT errors', async t => {
+  const r = safariRelay(t, {reply: {status: 500, text:async () => 'private server message'}});
+  const h = await r.open();
+  h.click(h.rdt());
+  await wait(175);
+  await r.visit();
+  assert.equal(h.rdt().textContent, 'Check RDT');
+  assert.equal(r.calls.length, 1);
+  assert.doesNotMatch(h.root.textContent + JSON.stringify(r.shared.data.get('rdJdLoader.rdtSignal.v1')), /private server message/);
 });
