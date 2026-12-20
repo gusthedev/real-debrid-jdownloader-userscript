@@ -4,7 +4,15 @@
 
 ## Sending to RDT
 
-Sign in to [RDT-Client 2.0.147 or newer](https://github.com/rogerfar/rdt-client/releases/tag/v2.0.147) in the same browser profile. Configure a supported provider in RDT. Use **Settings → Test connection** to check the protected version endpoint with the browser session. The test neither creates a job nor verifies a particular host or provider. If sign-in is required, open the configured base URL, sign in and test again. Browser cookie restrictions may prevent a cross-site session. Keep authentication enabled.
+Sign in to [RDT-Client 2.0.147 or newer](https://github.com/rogerfar/rdt-client/releases/tag/v2.0.147) in the same browser profile. Configure a supported provider in RDT. Use **Settings → Test connection** to check the protected version endpoint with the browser session. The test neither creates a job nor verifies a particular host or provider. If sign-in is required, open the configured base URL, sign in and test again. Keep authentication enabled.
+
+### Safari and the RDT session
+
+With loader 1.4.1 and core 8.0.1, **Send to RDT** and **Test connection** use a temporary background tab in Safari. Stay signed in to RDT in that Safari profile. Leave both tabs open until the check or job finishes. The temporary tab closes automatically. Chrome still uses a direct request. Neither mode changes the local download default.
+
+- Allow Tampermonkey on the exact configured RDT site and keep that site out of private exclusions if using the Safari tab. The loader skips its normal buttons, link scanning and core updates on the configured RDT admin pages. Private exclusions still take priority.
+- The loader uses `GM_openInTab`, `GM_saveTab` and `GM_getTabs`. It opens one tab per job or test with a random identifier in the fragment. URLs travel in temporary script tab data, cleared on completion. The script uses a separate storage signal for coordination and the result. No server password or cookie is copied. The tab uses the existing same-origin session and refuses redirects. Use HTTPS.
+- A changed selection or server before handoff stops the operation. If the temporary tab closes after handoff, check the RDT queue before resending. The script does not automatically repeat a possibly accepted job. Reload old tabs after updating both components.
 
 - Each selected multipart archive on one host goes to `POST Api/Torrents/UploadDdlLinks` as one ordered job. Choose a single mirror. Selecting multiple hosts for the same archive deliberately creates separate jobs. Other files each get their own job because RDT treats different hosts within a job as alternatives. Verify names, missing parts and mirrors first. Only send a complete set if you want automatic extraction.
 - Keep the page open until RDT accepts the jobs. A successful response must contain a nonempty job ID. **Accepted** means queued. Check completion in RDT. A changed link, exclusion, failed request or uncertain result stops further submissions. Review History before continuing. RDT can reject a repeat even if browser history was cleared. Use the existing job in RDT to retry.

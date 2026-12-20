@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      8.0.0
+// @version      8.0.1
 // @description  Adds Real-Debrid OAuth and verified RDT controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '8.0.0';
+  const CORE_VERSION = '8.0.1';
   const loader = globalThis.RD_JD_LOADER;
   // Tampermonkey runs the loader, which evaluates this core in the same scope.
   const scriptInfo = () => typeof GM_info !== 'undefined' && GM_info?.script;
@@ -213,7 +213,7 @@
   }
 
   // Use the RDT browser session. Never send an RD token or display a server error body.
-  function requestRDT(urls) {
+  function requestRDT(urls, stillValid) {
     const probe = urls === undefined;
     const url = rdtBase + (probe ? 'Api/Settings/Version' : 'Api/Torrents/UploadDdlLinks');
     return new Promise((resolve, reject) => {
@@ -252,8 +252,10 @@
         },
         onerror: () => fail('Cannot reach RDT. Check the server and Tampermonkey host permission.'),
         ontimeout: () => fail('RDT did not respond in time.'),
-        onabort: () => fail('RDT request cancelled.')
-      });
+        onabort: () => loader?.viaTab
+          ? fail('RDT tab unavailable or selection changed. Check your sign-in and exclusions, then try again.', true)
+          : fail('RDT request cancelled.')
+      }, stillValid);
     });
   }
 
@@ -1033,7 +1035,8 @@
           if (job.some(group => !matches(group))) return notify('A selected link changed. Review the current page links.');
           result = 'unknown';
           try {
-            await requestRDT(job.map(group => group.url));
+            await requestRDT(job.map(group => group.url),
+              () => canSend() && ownsClaim(claim) && job.every(matches));
             result = 'accepted';
             accepted += job.length;
           } catch (error) {
@@ -2039,7 +2042,7 @@
     focusKeys.set(panel.connect, 'connect');
     focusKeys.set(select, 'display');
     row('Real-Debrid', describeOAuthStatus(), panel.connect);
-    if (loader?.configure) row('Remote destination', rdtBase ? 'RDT-Client · manual-ddl' : 'Local downloads only',
+    if (loader?.configure) row('Remote destination', rdtBase ? 'RDT-Client · manual-ddl' + (loader.viaTab ? ' · Safari tab' : '') : 'Local downloads only',
       command('Configure RDT', loader.configure));
     if (!canUseRDT()) row('RDT', setupHint);
     else row('RDT', panel.rdtReport || 'Not tested this visit', command('Test connection', async () => {

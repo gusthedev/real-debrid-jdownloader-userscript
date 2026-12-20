@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader
 // @namespace    https://tampermonkey.net/
-// @version      1.4.0
+// @version      1.4.1
 // @updateURL    https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js
 // @description  Loads the shared Real-Debrid/RDT-Client script with private local configuration.
@@ -37,6 +37,9 @@
 // @exclude      *://youtube.com/*
 // @exclude      *://*.youtube.com/*
 // @grant        GM_xmlhttpRequest
+// @grant        GM_openInTab
+// @grant        GM_saveTab
+// @grant        GM_getTabs
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
 // @grant        GM_getValue
@@ -98,12 +101,129 @@
   }
 
   const initial = readProfile();
-  const excluded = config => config.excludedDomains.some(d => hostname === d || hostname.endsWith('.' + d));
+  const excluded = (config, host = hostname) => config.excludedDomains.some(d => host === d || host.endsWith('.' + d));
   if (initial && excluded(initial)) return;
 
   function allowedProfile() {
     const current = readProfile();
     return current && !excluded(current) ? current : null;
+  }
+
+  // Safari can be signed in at RDT while extension requests are signed out.
+  // Open a first-party tab only for an explicit operation. Its fragment carries
+  // a random rendezvous ID, never links, credentials or a command.
+  const viaTab = typeof navigator !== 'undefined' && /Version\/[\d.]+.*Safari\//.test(navigator.userAgent)
+    && !/Chrome\/|Chromium\/|CriOS\/|Edg\//.test(navigator.userAgent);
+  const signal = 'rdJdLoader.rdtSignal.v1';
+  const readRoute = 'Api/Settings/Version';
+  const writeRoute = 'Api/Torrents/UploadDdlLinks';
+  const uuid = () => window.crypto.randomUUID();
+  const currentServer = base => allowedProfile()?.rdtBase === base;
+  let pending;
+
+  // Keep ordinary controls and link scanning off the configured RDT admin UI.
+  // Exclusions always take precedence, including on the temporary tab.
+  const admin = initial?.rdtBase && new URL(initial.rdtBase);
+  if (admin && location.origin === admin.origin &&
+      (location.pathname === admin.pathname.slice(0, -1) || location.pathname.startsWith(admin.pathname))) {
+    const id = location.hash.match(/^#rdt-([a-f0-9-]{36})$/)?.[1];
+    if (viaTab && id && location.href === admin.href + '#rdt-' + id &&
+        typeof GM_addValueChangeListener === 'function' && typeof GM_getTabs === 'function' &&
+        typeof window.crypto?.randomUUID === 'function') serveRDT(admin.href, id);
+    return;
+  }
+
+  function serveRDT(base, id) {
+    const target = uuid();
+    let used = false;
+    GM_addValueChangeListener(signal, (_key, _old, msg, remote) => {
+      if (!remote || used || msg?.id !== id || msg.target !== target || msg.step !== 'send') return;
+      used = true;
+      GM_getTabs(async tabs => {
+        const job = Object.values(tabs || {}).find(tab => tab?.id === id && tab.target === target);
+        if (!job || job.base !== base || !(job.until > Date.now()) || !currentServer(base) ||
+            location.href !== base + '#rdt-' + id) return;
+        const reply = { id, target, step: 'done', status: 0 };
+        try {
+          // No caller-provided URL, method, headers, category or credentials.
+          const probe = job.links === null;
+          const response = await fetch(base + (probe ? readRoute : writeRoute), {
+            method: probe ? 'GET' : 'POST', credentials: 'same-origin', mode: 'same-origin',
+            redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
+            ...(!probe && { headers: { 'Content-Type': 'application/json' }, body: ddlBody(job.links) })
+          });
+          const text = await response.text();
+          if (response.status === 200) {
+            const result = JSON.parse(text);
+            const value = probe ? result?.version : result?.torrentId;
+            if (typeof value === 'string' && /^[a-f\d.-]{1,64}$/i.test(value)) {
+              reply.body = JSON.stringify(probe ? { version: value } : { torrentId: value });
+            }
+          } else if (response.status === 400 && text === 'These links were already added') reply.body = text;
+          reply.status = response.status;
+        } catch { /* No automatic retry after a possible write. */ }
+        GM_setValue(signal, reply);
+      });
+    });
+    GM_setValue(signal, { id, target, step: 'ready' });
+  }
+
+  function ddlBody(links) {
+    if (typeof links !== 'string' || !links || !links.split('\r\n').every(link => /^https?:\/\/[^\s]+$/i.test(link))) {
+      throw new Error('Invalid RDT links');
+    }
+    return JSON.stringify({ links, torrent: { category: 'manual-ddl', downloadRetryAttempts: 3 } });
+  }
+
+  function requestInTab(base, request, stillValid) {
+    const reject = () => request.onabort?.();
+    // A cached 8.0.0 core cannot recheck the source after the tab opens.
+    if ((request.method === 'POST' && typeof stillValid !== 'function') ||
+        pending || typeof GM_openInTab !== 'function' || typeof GM_saveTab !== 'function' ||
+        typeof GM_getTabs !== 'function' || typeof GM_addValueChangeListener !== 'function' ||
+        typeof window.crypto?.randomUUID !== 'function') return reject();
+    const id = uuid();
+    const until = Date.now() + (request.method === 'GET' ? 12000 : 24000);
+    let tab, timer, target, sent = false;
+    function finish(callback) {
+      if (pending !== receive) return;
+      pending = null;
+      window.clearTimeout(timer);
+      if (target) GM_saveTab({});
+      if (GM_getValue(signal)?.id === id) GM_deleteValue(signal);
+      try { tab?.close(); } catch { /* Already closed. */ }
+      callback();
+    }
+    function valid() {
+      return Date.now() < until && currentServer(base) && (!stillValid || stillValid());
+    }
+    function receive(msg) {
+      if (msg?.cancel) return finish(sent ? request.onerror : reject);
+      if (msg?.id !== id) return;
+      if (!target && msg.step === 'ready' && msg.target) {
+        if (!valid()) return finish(reject);
+        target = msg.target;
+        try {
+          const links = request.method === 'GET' ? null : JSON.parse(request.data).links;
+          if (request.method === 'POST' && request.data !== ddlBody(links)) return finish(reject);
+          GM_saveTab({ id, target, base, until, links }, () => {
+            if (pending !== receive || sent) return;
+            if (!valid()) return finish(reject);
+            sent = true;
+            GM_setValue(signal, { id, target, step: 'send' });
+          });
+        } catch { finish(reject); }
+      } else if (sent && msg.step === 'done' && msg.target === target) {
+        finish(() => msg.status ? request.onload({ status: msg.status, responseText: msg.body }) : request.onerror());
+      }
+    }
+    pending = receive;
+    timer = window.setTimeout(() => finish(sent ? request.ontimeout : reject), until - Date.now());
+    try {
+      tab = GM_openInTab(base + '#rdt-' + id, { active: false });
+      if (!tab) return finish(reject);
+      tab.onclose = () => finish(sent ? request.onerror : reject);
+    } catch { finish(reject); }
   }
 
   function configure() {
@@ -153,7 +273,7 @@
 
   // Also protect older cached cores after a native loader upgrade. Recheck
   // authorization at dispatch, including in tabs open during a profile change.
-  function coreRequest(request) {
+  function coreRequest(request, stillValid) {
     const current = allowedProfile();
     if (!current) return request.onerror?.();
     const destination = new URL(request.url);
@@ -161,12 +281,15 @@
       return GM_xmlhttpRequest(request);
     }
     const base = profile.rdtBase;
-    const route = request.method === 'POST' ? 'Api/Torrents/UploadDdlLinks' :
-      request.method === 'GET' ? 'Api/Settings/Version' : '';
+    const route = request.method === 'POST' ? writeRoute : request.method === 'GET' ? readRoute : '';
     if (!base || current.rdtBase !== base || !route || request.url !== base + route ||
         Object.keys(request.headers || {}).some(name => !['accept', 'content-type'].includes(name.toLowerCase()))) {
       request.onerror?.();
       return;
+    }
+    if (viaTab) {
+      if (excluded(current, new URL(base).hostname)) return request.onabort?.();
+      return requestInTab(base, request, stillValid);
     }
     return GM_xmlhttpRequest({ ...request, redirect: 'error', nocache: true });
   }
@@ -231,6 +354,7 @@
 
   globalThis.RD_JD_LOADER = Object.freeze({
     getStatus,
+    viaTab,
     fetchLoaderVersion,
     isAllowed: () => Boolean(allowedProfile()),
     configure,
@@ -459,6 +583,10 @@
   // Notifications can arrive late or be missed while a page is frozen.
   // Always read storage, never apply an event's possibly stale payload.
   if (typeof GM_addValueChangeListener === 'function') {
+    if (viaTab && initial.rdtBase) {
+      GM_addValueChangeListener(signal, (_key, _old, msg, remote) => { if (remote) pending?.(msg); });
+      window.addEventListener('pagehide', () => pending?.({ cancel: true }));
+    }
     GM_addValueChangeListener(PROFILE_KEY, reconcileProfile);
     GM_addValueChangeListener(STORAGE.status, (_key, _old, _next, remote) => {
       if (!remote) return;
