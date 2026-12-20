@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader
 // @namespace    https://tampermonkey.net/
-// @version      1.4.1
+// @version      1.4.2
 // @updateURL    https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js
 // @description  Loads the shared Real-Debrid/RDT-Client script with private local configuration.
@@ -114,7 +114,6 @@
   // a random rendezvous ID, never links, credentials or a command.
   const viaTab = typeof navigator !== 'undefined' && /Version\/[\d.]+.*Safari\//.test(navigator.userAgent)
     && !/Chrome\/|Chromium\/|CriOS\/|Edg\//.test(navigator.userAgent);
-  const signal = 'rdJdLoader.rdtSignal.v1';
   const readRoute = 'Api/Settings/Version';
   const writeRoute = 'Api/Torrents/UploadDdlLinks';
   const uuid = () => window.crypto.randomUUID();
@@ -128,44 +127,63 @@
       (location.pathname === admin.pathname.slice(0, -1) || location.pathname.startsWith(admin.pathname))) {
     const id = location.hash.match(/^#rdt-([a-f0-9-]{36})$/)?.[1];
     if (viaTab && id && location.href === admin.href + '#rdt-' + id &&
-        typeof GM_addValueChangeListener === 'function' && typeof GM_getTabs === 'function' &&
-        typeof window.crypto?.randomUUID === 'function') serveRDT(admin.href, id);
+        canUseTabs()) serveRDT(admin.href, id);
     return;
+  }
+
+  function canUseTabs() {
+    return typeof GM_saveTab === 'function' && typeof GM_getTabs === 'function' &&
+      typeof window.crypto?.randomUUID === 'function';
+  }
+
+  // Read this script's temporary tab records only during a user request.
+  // No persistent messages, change events or save callbacks are required.
+  function watchPeer(id, until, visit) {
+    let stopped = false;
+    function check() {
+      if (stopped || Date.now() >= until) return;
+      GM_getTabs(tabs => {
+        if (stopped || Date.now() >= until) return;
+        const peers = Object.values(tabs || {}).filter(tab => tab?.id === id);
+        if (!visit(peers)) window.setTimeout(check, 200);
+      });
+    }
+    check();
+    return () => { stopped = true; };
   }
 
   function serveRDT(base, id) {
     const target = uuid();
-    let used = false;
-    GM_addValueChangeListener(signal, (_key, _old, msg, remote) => {
-      if (!remote || used || msg?.id !== id || msg.target !== target || msg.step !== 'send') return;
-      used = true;
-      GM_getTabs(async tabs => {
-        const job = Object.values(tabs || {}).find(tab => tab?.id === id && tab.target === target);
-        if (!job || job.base !== base || !(job.until > Date.now()) || !currentServer(base) ||
-            location.href !== base + '#rdt-' + id) return;
-        const reply = { id, target, step: 'done', status: 0 };
-        try {
-          // No caller-provided URL, method, headers, category or credentials.
-          const probe = job.links === null;
-          const response = await fetch(base + (probe ? readRoute : writeRoute), {
-            method: probe ? 'GET' : 'POST', credentials: 'same-origin', mode: 'same-origin',
-            redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
-            ...(!probe && { headers: { 'Content-Type': 'application/json' }, body: ddlBody(job.links) })
-          });
-          const text = await response.text();
-          if (response.status === 200) {
-            const result = JSON.parse(text);
-            const value = probe ? result?.version : result?.torrentId;
-            if (typeof value === 'string' && /^[a-f\d.-]{1,64}$/i.test(value)) {
-              reply.body = JSON.stringify(probe ? { version: value } : { torrentId: value });
-            }
-          } else if (response.status === 400 && text === 'These links were already added') reply.body = text;
-          reply.status = response.status;
-        } catch { /* No automatic retry after a possible write. */ }
-        GM_setValue(signal, reply);
-      });
+    GM_saveTab({ id, target, step: 'ready' });
+    watchPeer(id, Date.now() + 24000, peers => {
+      const job = peers.find(tab => tab.step === 'send' && tab.target === target);
+      if (!job) return false;
+      if (job.base === base && job.until > Date.now() && currentServer(base) &&
+          location.href === base + '#rdt-' + id) void dispatch(job);
+      return true;
     });
-    GM_setValue(signal, { id, target, step: 'ready' });
+    async function dispatch(job) {
+      const reply = { id, target, step: 'done', status: 0 };
+      try {
+        // No caller-provided URL, method, headers, category or credentials.
+        const probe = job.links === null;
+        const response = await fetch(base + (probe ? readRoute : writeRoute), {
+          method: probe ? 'GET' : 'POST', credentials: 'same-origin', mode: 'same-origin',
+          redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
+          ...(!probe && { headers: { 'Content-Type': 'application/json' }, body: ddlBody(job.links) })
+        });
+        const text = await response.text();
+        if (response.status === 200) {
+          const result = JSON.parse(text);
+          const value = probe ? result?.version : result?.torrentId;
+          if (typeof value === 'string' && /^[a-f\d.-]{1,64}$/i.test(value)) {
+            reply.body = JSON.stringify(probe ? { version: value } : { torrentId: value });
+          }
+        } else if (response.status === 400 && text === 'These links were already added') reply.body = text;
+        reply.status = response.status;
+      } catch { /* No automatic retry after a possible write. */ }
+      GM_saveTab(reply);
+    }
   }
 
   function ddlBody(links) {
@@ -178,52 +196,53 @@
   function requestInTab(base, request, stillValid) {
     const reject = () => request.onabort?.();
     // A cached 8.0.0 core cannot recheck the source after the tab opens.
-    if ((request.method === 'POST' && typeof stillValid !== 'function') ||
-        pending || typeof GM_openInTab !== 'function' || typeof GM_saveTab !== 'function' ||
-        typeof GM_getTabs !== 'function' || typeof GM_addValueChangeListener !== 'function' ||
-        typeof window.crypto?.randomUUID !== 'function') return reject();
+    const probe = request.method === 'GET';
+    if ((!probe && typeof stillValid !== 'function') || pending ||
+        typeof GM_openInTab !== 'function' || !canUseTabs()) return reject();
     const id = uuid();
-    const until = Date.now() + (request.method === 'GET' ? 12000 : 24000);
-    let tab, timer, target, sent = false;
+    const until = Date.now() + (probe ? 15000 : 24000);
+    let tab, timer, target, stop;
     function finish(callback) {
-      if (pending !== receive) return;
+      if (pending !== cancel) return;
       pending = null;
+      stop?.();
       window.clearTimeout(timer);
       if (target) GM_saveTab({});
-      if (GM_getValue(signal)?.id === id) GM_deleteValue(signal);
       try { tab?.close(); } catch { /* Already closed. */ }
       callback();
     }
-    function valid() {
-      return Date.now() < until && currentServer(base) && (!stillValid || stillValid());
+    function cancel() {
+      finish(target ? request.onerror : reject);
     }
-    function receive(msg) {
-      if (msg?.cancel) return finish(sent ? request.onerror : reject);
-      if (msg?.id !== id) return;
-      if (!target && msg.step === 'ready' && msg.target) {
-        if (!valid()) return finish(reject);
-        target = msg.target;
-        try {
-          const links = request.method === 'GET' ? null : JSON.parse(request.data).links;
-          if (request.method === 'POST' && request.data !== ddlBody(links)) return finish(reject);
-          GM_saveTab({ id, target, base, until, links }, () => {
-            if (pending !== receive || sent) return;
-            if (!valid()) return finish(reject);
-            sent = true;
-            GM_setValue(signal, { id, target, step: 'send' });
-          });
-        } catch { finish(reject); }
-      } else if (sent && msg.step === 'done' && msg.target === target) {
-        finish(() => msg.status ? request.onload({ status: msg.status, responseText: msg.body }) : request.onerror());
-      }
-    }
-    pending = receive;
-    timer = window.setTimeout(() => finish(sent ? request.ontimeout : reject), until - Date.now());
+    pending = cancel;
+    timer = window.setTimeout(() => finish(target ? request.ontimeout : reject), until - Date.now());
     try {
       tab = GM_openInTab(base + '#rdt-' + id, { active: false });
       if (!tab) return finish(reject);
-      tab.onclose = () => finish(sent ? request.onerror : reject);
-    } catch { finish(reject); }
+      tab.onclose = cancel;
+      stop = watchPeer(id, until, peers => {
+        if (!target) {
+          const current = allowedProfile();
+          if (current?.rdtBase !== base || excluded(current, new URL(base).hostname)) {
+            finish(reject);
+            return true;
+          }
+          const ready = peers.find(peer => peer.step === 'ready' && peer.target);
+          if (!ready) return false;
+          try {
+            const links = probe ? null : JSON.parse(request.data).links;
+            if (!probe && (request.data !== ddlBody(links) || !stillValid())) return finish(reject);
+            target = ready.target;
+            GM_saveTab({ id, target, step: 'send', base, until, links });
+          } catch { finish(reject); }
+          return false;
+        }
+        const reply = peers.find(peer => peer.step === 'done' && peer.target === target);
+        if (!reply) return false;
+        finish(() => reply.status ? request.onload({ status: reply.status, responseText: reply.body }) : request.onerror());
+        return true;
+      });
+    } catch { cancel(); }
   }
 
   function configure() {
@@ -583,10 +602,6 @@
   // Notifications can arrive late or be missed while a page is frozen.
   // Always read storage, never apply an event's possibly stale payload.
   if (typeof GM_addValueChangeListener === 'function') {
-    if (viaTab && initial.rdtBase) {
-      GM_addValueChangeListener(signal, (_key, _old, msg, remote) => { if (remote) pending?.(msg); });
-      window.addEventListener('pagehide', () => pending?.({ cancel: true }));
-    }
     GM_addValueChangeListener(PROFILE_KEY, reconcileProfile);
     GM_addValueChangeListener(STORAGE.status, (_key, _old, _next, remote) => {
       if (!remote) return;
@@ -594,6 +609,7 @@
       else reconcileProfile(); // Another tab populated an empty cache.
     });
   }
+  if (viaTab && admin) window.addEventListener('pagehide', () => pending?.());
   window.addEventListener?.('focus', reconcileProfile);
   window.addEventListener?.('pageshow', reconcileProfile);
   window.document?.addEventListener('visibilitychange', () => {
