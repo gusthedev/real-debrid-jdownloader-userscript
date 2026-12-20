@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader
 // @namespace    https://tampermonkey.net/
-// @version      1.4.2
+// @version      1.4.3
 // @updateURL    https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.user.js
 // @description  Loads the shared Real-Debrid/RDT-Client script with private local configuration.
@@ -116,9 +116,10 @@
     && !/Chrome\/|Chromium\/|CriOS\/|Edg\//.test(navigator.userAgent);
   const readRoute = 'Api/Settings/Version';
   const writeRoute = 'Api/Torrents/UploadDdlLinks';
+  const jobTimeout = 24000;
   const uuid = () => window.crypto.randomUUID();
   const currentServer = base => allowedProfile()?.rdtBase === base;
-  let pending;
+  let activeRelay;
 
   // Keep ordinary controls and link scanning off the configured RDT admin UI.
   // Exclusions always take precedence, including on the temporary tab.
@@ -155,15 +156,20 @@
   function serveRDT(base, id) {
     const target = uuid();
     GM_saveTab({ id, target, step: 'ready' });
-    watchPeer(id, Date.now() + 24000, peers => {
-      const job = peers.find(tab => tab.step === 'send' && tab.target === target);
-      if (!job) return false;
-      if (job.base === base && job.until > Date.now() && currentServer(base) &&
-          location.href === base + '#rdt-' + id) void dispatch(job);
-      return true;
-    });
+    listen(target, Date.now() + jobTimeout);
+    // Each reply supplies a fresh target for the next job. An old send or
+    // delayed reply can never match the next exchange, even after a tab wakes.
+    function listen(target, until) {
+      watchPeer(id, until, peers => {
+        const job = peers.find(tab => tab.step === 'send' && tab.target === target);
+        if (!job) return false;
+        if (job.base === base && job.until > Date.now() && currentServer(base) &&
+            location.href === base + '#rdt-' + id) void dispatch(job);
+        return true;
+      });
+    }
     async function dispatch(job) {
-      const reply = { id, target, step: 'done', status: 0 };
+      const reply = { id, target: job.target, step: 'done', status: 0 };
       try {
         // No caller-provided URL, method, headers, category or credentials.
         const probe = job.links === null;
@@ -182,7 +188,12 @@
         } else if (response.status === 400 && text === 'These links were already added') reply.body = text;
         reply.status = response.status;
       } catch { /* No automatic retry after a possible write. */ }
+      if (job.batch && reply.status === 200 && job.until > Date.now()) {
+        reply.next = uuid();
+        reply.expires = Date.now() + jobTimeout;
+      }
       GM_saveTab(reply);
+      if (reply.next) listen(reply.next, reply.expires);
     }
   }
 
@@ -193,53 +204,82 @@
     return JSON.stringify({ links, torrent: { category: 'manual-ddl', downloadRetryAttempts: 3 } });
   }
 
-  function requestInTab(base, request, stillValid) {
+  // The core owns the batch lifetime. Open lazily, after the first claim.
+  // Older cores and connection tests still get a single-use tab.
+  function createRDTBatch() {
+    const relay = {};
+    return {
+      request: (request, stillValid) => coreRequest(request, stillValid, relay),
+      close: () => closeRelay(relay)
+    };
+  }
+
+  function closeRelay(relay) {
+    if (relay.closed) return;
+    relay.closed = true;
+    if (activeRelay === relay) activeRelay = null;
+    relay.cancel?.();
+    try { if (relay.tab && !relay.tab.closed) relay.tab.close(); } catch { /* Already closed. */ }
+  }
+
+  function requestInTab(base, request, stillValid, batch) {
     const reject = () => request.onabort?.();
-    // A cached 8.0.0 core cannot recheck the source after the tab opens.
     const probe = request.method === 'GET';
-    if ((!probe && typeof stillValid !== 'function') || pending ||
-        typeof GM_openInTab !== 'function' || !canUseTabs()) return reject();
-    const id = uuid();
-    const until = Date.now() + (probe ? 15000 : 24000);
-    let tab, timer, target, stop;
-    function finish(callback) {
-      if (pending !== cancel) return;
-      pending = null;
+    const relay = batch || {};
+    if ((!probe && typeof stillValid !== 'function') || relay.closed || relay.cancel ||
+        (activeRelay && activeRelay !== relay) || typeof GM_openInTab !== 'function' || !canUseTabs()) return reject();
+    relay.id ??= uuid();
+    const { id } = relay;
+    const until = Date.now() + (probe ? 15000 : jobTimeout);
+    let timer, target, stop;
+    function finish(callback, reply) {
+      if (relay.cancel !== cancel) return;
+      relay.cancel = null;
       stop?.();
       window.clearTimeout(timer);
-      if (target) GM_saveTab({});
-      try { tab?.close(); } catch { /* Already closed. */ }
+      if (target) {
+        try { GM_saveTab({}); } catch { closeRelay(relay); }
+      }
+      if (batch && reply?.next && !relay.closed) {
+        relay.next = reply.next;
+        relay.expires = reply.expires;
+      } else closeRelay(relay);
       callback();
     }
     function cancel() {
       finish(target ? request.onerror : reject);
     }
-    pending = cancel;
+    activeRelay = relay;
+    relay.cancel = cancel;
     timer = window.setTimeout(() => finish(target ? request.ontimeout : reject), until - Date.now());
     try {
-      tab = GM_openInTab(base + '#rdt-' + id, { active: false });
-      if (!tab) return finish(reject);
-      tab.onclose = cancel;
+      if (!relay.tab) {
+        relay.tab = GM_openInTab(base + '#rdt-' + id, { active: false });
+        if (!relay.tab) return finish(reject);
+        relay.tab.onclose = () => closeRelay(relay);
+      }
       stop = watchPeer(id, until, peers => {
         if (!target) {
           const current = allowedProfile();
-          if (current?.rdtBase !== base || excluded(current, new URL(base).hostname)) {
+          if (current?.rdtBase !== base || excluded(current, new URL(base).hostname) ||
+              relay.tab.closed || (relay.next && Date.now() >= relay.expires)) {
             finish(reject);
             return true;
           }
-          const ready = peers.find(peer => peer.step === 'ready' && peer.target);
+          const ready = relay.next || peers.find(peer => peer.step === 'ready' && peer.target)?.target;
           if (!ready) return false;
           try {
             const links = probe ? null : JSON.parse(request.data).links;
             if (!probe && (request.data !== ddlBody(links) || !stillValid())) return finish(reject);
-            target = ready.target;
-            GM_saveTab({ id, target, step: 'send', base, until, links });
+            target = ready;
+            GM_saveTab({ id, target, step: 'send', base, until, links, batch: Boolean(batch) });
           } catch { finish(reject); }
           return false;
         }
         const reply = peers.find(peer => peer.step === 'done' && peer.target === target);
         if (!reply) return false;
-        finish(() => reply.status ? request.onload({ status: reply.status, responseText: reply.body }) : request.onerror());
+        if (!reply.status) finish(request.onerror);
+        else finish(() => request.onload({ status: reply.status, responseText: reply.body }), reply);
         return true;
       });
     } catch { cancel(); }
@@ -292,7 +332,7 @@
 
   // Also protect older cached cores after a native loader upgrade. Recheck
   // authorization at dispatch, including in tabs open during a profile change.
-  function coreRequest(request, stillValid) {
+  function coreRequest(request, stillValid, batch) {
     const current = allowedProfile();
     if (!current) return request.onerror?.();
     const destination = new URL(request.url);
@@ -308,7 +348,7 @@
     }
     if (viaTab) {
       if (excluded(current, new URL(base).hostname)) return request.onabort?.();
-      return requestInTab(base, request, stillValid);
+      return requestInTab(base, request, stillValid, batch);
     }
     return GM_xmlhttpRequest({ ...request, redirect: 'error', nocache: true });
   }
@@ -374,6 +414,7 @@
   globalThis.RD_JD_LOADER = Object.freeze({
     getStatus,
     viaTab,
+    createRDTBatch: viaTab ? createRDTBatch : undefined,
     fetchLoaderVersion,
     isAllowed: () => Boolean(allowedProfile()),
     configure,
@@ -609,7 +650,9 @@
       else reconcileProfile(); // Another tab populated an empty cache.
     });
   }
-  if (viaTab && admin) window.addEventListener('pagehide', () => pending?.());
+  if (viaTab && admin) window.addEventListener('pagehide', () => {
+    if (activeRelay) closeRelay(activeRelay);
+  });
   window.addEventListener?.('focus', reconcileProfile);
   window.addEventListener?.('pageshow', reconcileProfile);
   window.document?.addEventListener('visibilitychange', () => {

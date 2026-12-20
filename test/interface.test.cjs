@@ -2114,7 +2114,7 @@ test('URLs the RDT text parser would silently truncate are never posted', async 
   }
 });
 
-function safariRelay(t, { reply } = {}) {
+function safariRelay(t, { reply, markup = sample } = {}) {
   const shared = liveStorage();
   const windows = [], saved = new Map(), calls = [];
   const options = { script: loader, prepare(w) {
@@ -2132,11 +2132,18 @@ function safariRelay(t, { reply } = {}) {
     w.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 200 ? 8 : ms, ...args);
     w.fetch = async (url, init) => {
       calls.push({ url, init });
+      if (typeof reply === 'function') return reply(calls.length);
       return reply ?? { status: 200, text: async () => init.method === 'GET' ? versionResponse : jobResponse };
     };
   }};
-  const open = url => page(t, sample, shared, { ...options, url });
-  return { shared, windows, saved, calls, open, async visit() {
+  const open = url => page(t, url ? sample : markup, shared, { ...options, url });
+  return { shared, windows, saved, calls, open, async batch() {
+    const h = await open();
+    await h.useRDT();
+    h.click(h.get('footer .primary'));
+    await waitForRelay(() => windows.length > 0);
+    return h;
+  }, async visit() {
     const worker = await open(windows.at(-1).url);
     await wait(55);
     return worker;
@@ -2234,4 +2241,144 @@ test('Safari keeps ambiguous writes protected and redacts RDT errors', async t =
   assert.equal(h.rdt().textContent, 'Check RDT');
   assert.equal(r.calls.length, 1);
   assert.doesNotMatch(h.root.textContent + JSON.stringify([...r.saved.values()]), /private server message/);
+});
+
+async function waitForRelay(ready) {
+  const deadline = Date.now() + 2000;
+  while (!ready() && Date.now() < deadline) await wait(10);
+  assert.ok(ready(), 'Safari relay did not reach the expected state');
+}
+
+const safariBatchLinks = archive('files.example', [2, 1], '?sig=a%2Bb#part') + sample + sample.replace('opaque', 'last');
+const safariAccepted = { status: 200, text: async () => jobResponse };
+
+test('Safari reuses one background tab for a complete batch with separate, ordered RDT jobs', async t => {
+  const r = safariRelay(t, { markup:safariBatchLinks });
+  const h = await r.batch();
+  await r.visit();
+  await waitForRelay(() => r.windows[0].closed);
+  assert.equal(r.windows.length, 1);
+  assert.deepEqual(r.calls.map(c => JSON.parse(c.init.body).links), [
+    [1,2].map(n => 'https://files.example/file/id/Studio.Session.part' + n + '.rar?sig=a%2Bb#part').join('\r\n'),
+    'https://files.example/item?t=opaque#part', 'https://files.example/item?t=last#part'
+  ]);
+  assert.deepEqual(r.shared.data.get(ledgerKey).map(e => e.state), Array(4).fill('accepted'));
+  assert.deepEqual(r.saved.get(h.w), {});
+  assert.equal(h.requests.length, 0);
+});
+
+test('Safari waits for each matching reply, ignores stale records and stops on rejection', async t => {
+  const second = Promise.withResolvers();
+  const r = safariRelay(t, { markup:safariBatchLinks, reply: n => n === 2 ? second.promise : safariAccepted });
+  const h = await r.batch();
+  const worker = await r.visit();
+  await waitForRelay(() => r.calls.length === 2);
+  const lastReply = r.saved.get(worker.w);
+  const pending = r.saved.get(h.w);
+  assert.equal(lastReply.id, pending.id);
+  assert.notEqual(lastReply.target, pending.target);
+  assert.equal(lastReply.next, pending.target);
+  // The last successful reply stays visible while the second request is pending.
+  await wait(150);
+  assert.equal(r.calls.length, 2);
+  assert.equal(r.windows.length, 1);
+  assert.ok(!r.windows[0].closed);
+  assert.deepEqual(r.shared.data.get(ledgerKey).map(e => e.state), ['accepted','accepted','sending']);
+  second.resolve({ status:403, text:async () => 'private error' });
+  await waitForRelay(() => r.windows[0].closed);
+  assert.deepEqual(r.saved.get(h.w), {});
+  assert.deepEqual(r.shared.data.get(ledgerKey).map(e => e.state), ['accepted','accepted']);
+  assert.deepEqual([...h.d.querySelectorAll(controls + ' button:last-child')].map(b => b.textContent),
+    ['✓ Accepted','✓ Accepted','Retry RDT','Send to RDT']);
+  assert.doesNotMatch(h.root.textContent, /private error/);
+});
+
+test('Safari releases its batch tab when a later link, endpoint, exclusion or duplicate claim changes', async t => {
+  for (const change of ['link','server','exclude','duplicate']) {
+    const first = Promise.withResolvers();
+    const r = safariRelay(t, { markup:safariBatchLinks, reply: () => first.promise });
+    const h = await r.batch();
+    await r.visit();
+    await waitForRelay(() => r.calls.length === 1);
+    const link = h.d.querySelector('a[href*="opaque"]');
+    if (change === 'link') link.href = 'https://files.example/substituted';
+    if (change === 'server') r.shared.data.set(profileKey, {...approved, rdtBase:'https://rdt.invalid/new/'});
+    if (change === 'exclude') r.shared.data.set(profileKey, {...approved, excludedDomains:['rdt.invalid']});
+    if (change === 'duplicate') protect(r.shared, link.href, {local:false});
+    first.resolve(safariAccepted);
+    await waitForRelay(() => r.windows[0].closed);
+    assert.equal(r.calls.length, 1, change);
+    assert.equal(r.windows.length, 1, change);
+    assert.deepEqual(r.saved.get(h.w), {});
+    const records = r.shared.data.get(ledgerKey);
+    assert.equal(records.filter(e => e.owner !== 'previous' && e.state === 'accepted').length, 2);
+    assert.ok(!records.some(e => e.state === 'sending'));
+  }
+});
+
+test('Safari stops when either tab closes or the background listener expires between jobs', async t => {
+  for (const owner of ['source','worker','expired']) {
+    const first = Promise.withResolvers();
+    const r = safariRelay(t, { markup:safariBatchLinks, reply: () => first.promise });
+    const h = await r.batch();
+    await r.visit();
+    await waitForRelay(() => r.calls.length === 1);
+    const resume = holdDelay(h, 100);
+    first.resolve(safariAccepted);
+    await waitForRelay(() => r.shared.data.get(ledgerKey).length === 3);
+    if (owner === 'source') h.w.dispatchEvent(new h.w.Event('pagehide'));
+    else if (owner === 'worker') r.windows[0].close();
+    else {
+      const now = Date.now();
+      h.w.Date.now = () => now + 25000;
+    }
+    await resume();
+    await waitForRelay(() => r.windows[0].closed);
+    assert.equal(r.windows.length, 1);
+    assert.equal(r.calls.length, 1);
+    assert.deepEqual(r.saved.get(h.w), {});
+    assert.deepEqual(r.shared.data.get(ledgerKey).map(e => e.state), ['accepted','accepted']);
+  }
+});
+
+test('Safari protects an interrupted second job and ignores its late response', async t => {
+  const second = Promise.withResolvers();
+  const r = safariRelay(t, { markup:safariBatchLinks, reply: n => n === 2 ? second.promise : safariAccepted });
+  const h = await r.batch();
+  await r.visit();
+  await waitForRelay(() => r.calls.length === 2);
+  r.windows[0].close();
+  second.resolve(safariAccepted);
+  await tick();
+  assert.equal(r.windows.length, 1);
+  assert.equal(r.calls.length, 2);
+  assert.deepEqual(r.shared.data.get(ledgerKey).map(e => e.state), ['accepted','accepted','unknown']);
+  assert.deepEqual(r.saved.get(h.w), {});
+  assert.match(h.root.textContent, /Check RDT/);
+});
+
+test('Safari starts a fresh deadline for every job and does not share the tab with a connection check', async t => {
+  let elapsed = 0;
+  const r = safariRelay(t, { markup:safariBatchLinks, reply: () => {
+    elapsed += 10000;
+    return safariAccepted;
+  }});
+  const h = await r.batch();
+  const now = Date.now();
+  h.w.Date.now = () => now + elapsed;
+  const worker = await r.open(r.windows[0].url);
+  worker.w.Date.now = () => now + elapsed;
+  await waitForRelay(() => r.calls.length === 1 && !r.saved.get(h.w)?.links);
+  h.click(h.action('Settings'));
+  h.click(h.action('Test connection'));
+  await waitForRelay(() => r.windows[0].closed);
+  assert.equal(elapsed, 30000);
+  assert.equal(r.windows.length, 1);
+  assert.deepEqual(r.calls.map(c => c.init.method), ['POST','POST','POST']);
+  assert.deepEqual(r.shared.data.get(ledgerKey).map(e => e.state), Array(4).fill('accepted'));
+  h.click(h.action('Test connection'));
+  assert.equal(r.windows.length, 2);
+  assert.notEqual(r.windows[0].url, r.windows[1].url);
+  r.windows[1].close();
+  await tick();
 });
