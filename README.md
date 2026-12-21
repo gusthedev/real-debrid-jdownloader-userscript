@@ -8,11 +8,11 @@ Sign in to [RDT-Client 2.0.147 or newer](https://github.com/rogerfar/rdt-client/
 
 ### Safari and the RDT session
 
-With loader 1.4.3 and core 8.0.2, Safari opens **one temporary RDT tab per batch**. It sends one job at a time and waits for RDT to confirm each job before sending the next. Stay signed in to RDT in that Safari profile and leave both tabs open. The temporary tab closes when the batch finishes or stops. A single send or **Test connection** still uses its own temporary tab. Chrome sends requests directly. Local downloads remain the default.
+Safari opens **one temporary RDT tab per batch**. It sends one job at a time and waits for RDT to confirm each job before sending the next. Stay signed in to RDT in that Safari profile and leave both tabs open. The temporary tab closes when the batch finishes or stops. A single send or **Test connection** still uses its own temporary tab. Chrome sends requests directly. Local downloads remain the default.
 
 - Allow Tampermonkey on the exact configured RDT site and keep that site out of private exclusions if using the Safari tab. The loader skips its normal buttons, link scanning and core updates on the configured RDT admin pages. Private exclusions still take priority.
 - The loader uses `GM_openInTab`, `GM_saveTab` and `GM_getTabs`. The tab address contains a random identifier. Only the current job’s links travel in temporary script tab data, cleared after each reply. Each job has its own identifier and timeout so an earlier reply cannot confirm a later job. No links or messages are written to persistent script storage. No server password or cookie is copied. The tab uses the existing same-origin session and refuses redirects. Use HTTPS.
-- A changed selection or server before handoff stops the operation. If the temporary tab closes after handoff, check the RDT queue before resending. The script does not automatically repeat a possibly accepted job. Reload old tabs after updating both components.
+- If Safari detects that the temporary tab reloaded between jobs, the batch stops before handing over the next links. Earlier accepted jobs stay protected. Review the remaining links and choose **Retry RDT** for the unsent job. If the tab reloads or closes after handoff and the response is lost, **Check RDT** means you should check the queue before resending. The script never retries automatically.
 
 - Each selected multipart archive on one host goes to `POST Api/Torrents/UploadDdlLinks` as one ordered job. Choose a single mirror. Selecting multiple hosts for the same archive deliberately creates separate jobs. Other files each get their own job because RDT treats different hosts within a job as alternatives. Verify names, missing parts and mirrors first. Only send a complete set if you want automatic extraction.
 - Keep the page open until RDT accepts the jobs. A successful response must contain a nonempty job ID. **Accepted** means queued. Check completion in RDT. A changed link, exclusion, failed request or uncertain result stops further submissions. Review History before continuing. RDT can reject a repeat even if browser history was cleared. Use the existing job in RDT to retry.
@@ -40,7 +40,7 @@ Open **Page links** with the link count at the bottom of a page, the Tampermonke
 - **Reset one file.** Choose **Reset** in **History** for that file and destination, or beside a protected link in **Select links**. Confirm, then select the file again. Resetting a local download leaves the RDT result intact and vice versa.
 - **Start over on the page.** Choose **History → Clear History** to forget finished results for both destinations, including cached file links and temporary duplicate protection. Check any uncertain requests before retrying.
 
-Reset and Clear History keep active requests, downloaded files, settings and account connections intact. Neither starts a transfer or changes the RDT queue. Duplicate protection is shared for identical URLs across tabs using the same loader. Other tabs keep their own in-memory results. Unrelated URLs retain their protection.
+Reset and Clear History keep active requests, downloaded files, settings and account connections intact. Neither starts a transfer or changes the RDT queue. Local history is independent of the configured RDT server. Remote history, duplicate checks and resets apply only to the same RDT base URL, including the protocol, host, port and subfolder. Other tabs keep their own in-memory results. Unrelated URLs retain their protection.
 
 ## Privacy model
 
@@ -74,12 +74,12 @@ Install the [standard loader](https://raw.githubusercontent.com/gusthedev/real-d
 
 ## Changes in open tabs
 
-After Tampermonkey updates the existing script and the shared core is cached, reload older tabs once to run **loader 1.3.4 and core 7.7.9** together. The loader guards API requests even with a cached older core. The core also guards browser downloads, pending actions and controls. Both loader identities keep their existing settings and OAuth sessions.
+After Tampermonkey updates the existing script and the shared core is cached, reload older tabs once to run **loader 1.4.4 and core 8.0.3** together. Both loader identities keep their existing settings and OAuth sessions. Earlier RDT records lack a server identity and expire without being assigned to a server. Check the RDT queue before repeating a recent send from an older version.
 
 - Adding an exclusion hides the controls and stops new requests on the domain and its subdomains as soon as the change is visible to that tab. A missing or invalid profile also blocks requests. The loader checks storage before starting the core and before sending requests. It rechecks on settings notifications, page restoration, focus and return to a visible tab. There is no polling.
 - Downloads already handed to the browser or RDT continue. An outstanding token refresh can save rotated credentials. An update already in flight can populate the shared cache without starting the core on an excluded page. Excluding a page cannot retract links already revealed.
 - Removing an exclusion restores controls on a previously running tab. Review remaining parts and resume them yourself. A tab that started excluded or unconfigured needs a reload. If startup was interrupted before a core was cached, reload once the page is allowed.
-- Changing the authorized RDT address leaves local downloads available. Reload existing tabs before sending to the new address. Pending sends never switch destinations.
+- Changing the authorized RDT address leaves local downloads available. Old tabs hide remote results and prompt you to reload. Pending sends never switch destinations. Returning to the original server restores its unexpired results.
 
 Settings propagate through Tampermonkey within one installation. A suspended tab checks the latest saved state when it returns. It cannot detect an exclusion that was both added and removed while it missed all notifications.
 

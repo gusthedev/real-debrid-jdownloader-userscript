@@ -944,7 +944,8 @@ function localStorageFixture(hosts = ['files.example']) {
 }
 
 function protect(shared, url, { local = true, state = 'accepted', owner = 'previous' } = {}) {
-  const key = createHash('sha256').update((local ? 'local:' : 'rdt:') + url).digest('hex');
+  const base = shared.data.get(profileKey)?.rdtBase ?? 'https://rdt.example/';
+  const key = createHash('sha256').update((local ? 'local:' : 'rdt:' + base + '\n') + url).digest('hex');
   const entry = { key, state, owner, until: Date.now() + 600000, busyUntil: Date.now() + 30000 };
   shared.data.set(ledgerKey, [...(shared.data.get(ledgerKey) || []).filter(e => e.key !== key), entry]);
   return entry;
@@ -1534,6 +1535,113 @@ test('live endpoint change during reservation never reroutes a RDT send or marks
   h.respond(h.requests[0], JSON.stringify([{download:'https://direct.example/a'}, {download:'https://direct.example/b'}]));
   await tick();
   assert.equal(h.popups[0].document.querySelectorAll('a').length, 2);
+});
+
+test('RDT history follows the approved base URL while local protection survives server changes', async t => {
+  const shared = liveStorage();
+  const open = () => page(t, sample, shared, { script: loader });
+  const local = protect(shared, 'https://files.example/item?t=opaque#part');
+  const a = await open();
+  a.click(a.rdt());
+  await waitForRelay(() => a.requests.length === 1);
+  a.respond(a.requests[0]);
+  await tick();
+  const original = shared.data.get(ledgerKey).find(entry => entry.key !== local.key);
+  assert.equal(original.state, 'accepted');
+  for (const rdtBase of ['https://rdt.invalid/other/', 'https://rdt.invalid:8181/', 'https://new.invalid/']) {
+    shared.data.set(profileKey, { ...approved, rdtBase, authorizedHost: new URL(rdtBase).hostname });
+    const b = await open();
+    await waitForRelay(() => b.rd().textContent === '✓ Requested');
+    assert.equal(b.rdt().textContent, 'Send to RDT', rdtBase);
+    b.key('KeyJ');
+    b.click(b.action('History'));
+    assert.equal(b.root.querySelectorAll('.row').length, 1);
+    assert.ok(b.get('[aria-label^="Reset local"]'));
+    b.click(b.rdt());
+    await waitForRelay(() => b.requests.length === 1);
+    assert.equal(b.requests[0].url, rdtBase + 'Api/Torrents/UploadDdlLinks');
+    b.respond(b.requests[0]);
+    await tick();
+    assert.doesNotMatch(JSON.stringify(shared.data.get(ledgerKey)), /rdt\.invalid|new\.invalid|other|opaque|files\.example/);
+    b.click(b.get('[aria-label^="Reset RDT"]'));
+    assert.deepEqual(shared.data.get(ledgerKey), [local, original]);
+  }
+  shared.data.set(profileKey, { ...approved, rdtBase:'https://RDT.invalid:443' });
+  const same = await open();
+  await waitForRelay(() => same.rd().textContent === '✓ Requested');
+  assert.equal(same.rdt().textContent, '✓ Accepted');
+  assert.equal(same.requests.length, 0);
+});
+
+test('unscoped RDT history expires without being attributed to a server or changing local results', async t => {
+  const shared = liveStorage();
+  const url = 'https://files.example/item?t=opaque#part';
+  const local = protect(shared, url);
+  const old = { ...local, key:createHash('sha256').update('rdt:' + url).digest('hex') };
+  shared.data.set(ledgerKey, [local, old]);
+  const h = await page(t, sample, shared, {script:loader});
+  await waitForRelay(() => h.rd().textContent === '✓ Requested');
+  await h.useRDT();
+  assert.equal(h.get('footer .primary').textContent, 'Send 1 to RDT');
+  assert.equal(h.rdt().textContent, 'Send to RDT');
+  assert.deepEqual(shared.data.get(ledgerKey), [local, old]);
+  old.until = Date.now() - 1;
+  await page(t, sample, shared, {script:loader});
+  assert.deepEqual(shared.data.get(ledgerKey), [local]);
+  assert.equal(h.requests.length, 0);
+});
+
+test('a changed server during Clear History preserves the original result until the server is restored', async t => {
+  const shared = liveStorage();
+  const entry = protect(shared, 'https://files.example/item?t=opaque#part', {local:false});
+  const h = await page(t, sample, shared, {script:loader});
+  await waitForRelay(() => h.rdt().textContent === '✓ Accepted');
+  h.key('KeyJ');
+  h.click(h.action('History'));
+  h.w.confirm = () => {
+    shared.data.set(profileKey, {...approved, rdtBase:'', authorizedHost:''});
+    return true;
+  };
+  h.click(h.action('Clear History'));
+  assert.equal(h.rdt().disabled, true);
+  assert.equal(h.rd().disabled, false);
+  assert.equal(h.action('Reset'), undefined);
+  assert.deepEqual(shared.data.get(ledgerKey), [entry]);
+  shared.data.set(profileKey, approved);
+  h.w.dispatchEvent(new h.w.Event('focus'));
+  assert.equal(h.rdt().textContent, '✓ Accepted');
+  assert.equal(h.requests.length, 0);
+});
+
+test('a late response stays with the original server and stale tabs hide its results', async t => {
+  const shared = liveStorage();
+  const a = await page(t, sample, shared, {script:loader});
+  a.click(a.rdt());
+  await waitForRelay(() => a.requests.length === 1);
+  const other = { ...approved, rdtBase:'https://rdt.invalid/two/' };
+  shared.data.set(profileKey, other);
+  a.w.dispatchEvent(new a.w.Event('pageshow'));
+  const b = await page(t, sample, shared, {script:loader});
+  a.respond(a.requests[0]);
+  await tick();
+  a.key('KeyJ');
+  a.click(a.action('History'));
+  assert.equal(a.rdt().textContent, 'Reload tab');
+  assert.equal(a.action('Reset'), undefined);
+  assert.match(a.root.textContent, /Reload this tab/);
+  await b.useRDT();
+  assert.equal(b.get('footer .primary').textContent, 'Send 1 to RDT');
+  b.click(b.get('footer .primary'));
+  await waitForRelay(() => b.requests.length === 1);
+  b.requests[0].ontimeout();
+  await tick();
+  assert.equal(b.rdt().textContent, 'Check RDT');
+  b.w.GM_setValue(profileKey, approved);
+  assert.equal(a.rdt().textContent, '✓ Accepted');
+  const c = await page(t, sample, shared, {script:loader});
+  await waitForRelay(() => c.rdt().textContent === '✓ Accepted');
+  assert.deepEqual(shared.data.get(ledgerKey).map(e => e.state), ['accepted','unknown']);
+  assert.equal(a.requests.length, 1);
 });
 
 test('live exclusion after RDT dispatch keeps the actual delivery result and does not retry', async t => {
@@ -2339,6 +2447,54 @@ test('Safari stops when either tab closes or the background listener expires bet
     assert.deepEqual(r.saved.get(h.w), {});
     assert.deepEqual(r.shared.data.get(ledgerKey).map(e => e.state), ['accepted','accepted']);
   }
+});
+
+test('Safari stops before publishing another job if the background tab reloads between jobs', async t => {
+  const first = Promise.withResolvers();
+  const r = safariRelay(t, { markup:safariBatchLinks, reply: () => first.promise });
+  const h = await r.batch();
+  const worker = await r.visit();
+  await waitForRelay(() => r.calls.length === 1);
+  const resume = holdDelay(h, 100);
+  first.resolve(safariAccepted);
+  await waitForRelay(() => r.shared.data.get(ledgerKey).length === 3);
+  // A reload keeps the same tab handle and fragment, but replaces its listener and tab data.
+  worker.w.close();
+  r.saved.delete(worker.w);
+  const replacement = await r.open(r.windows[0].url);
+  assert.equal(r.saved.get(replacement.w).step, 'ready');
+  const expire = holdDelay(h, 24000);
+  await resume();
+  const unsent = r.saved.get(h.w)?.step;
+  if (!r.windows[0].closed) await expire();
+  await tick();
+  assert.equal(r.windows.length, 1);
+  assert.equal(r.calls.length, 1);
+  assert.equal(r.windows[0].closed, true);
+  assert.deepEqual(r.saved.get(h.w), {});
+  assert.deepEqual(r.shared.data.get(ledgerKey).map(e => e.state), ['accepted','accepted']);
+  assert.notEqual(unsent, 'send');
+  assert.deepEqual([...h.d.querySelectorAll(controls + ' button:last-child')].map(b => b.textContent),
+    ['✓ Accepted','✓ Accepted','Retry RDT','Send to RDT']);
+});
+
+test('Safari keeps uncertainty if the background tab reloads after the second handoff', async t => {
+  const second = Promise.withResolvers();
+  const r = safariRelay(t, { markup:safariBatchLinks, reply: n => n === 2 ? second.promise : safariAccepted });
+  const h = await r.batch();
+  const expire = holdDelay(h, 24000);
+  const worker = await r.visit();
+  await waitForRelay(() => r.calls.length === 2);
+  worker.w.close();
+  r.saved.delete(worker.w);
+  await r.visit();
+  await expire();
+  assert.equal(r.calls.length, 2);
+  assert.equal(r.windows.length, 1);
+  assert.equal(r.windows[0].closed, true);
+  assert.deepEqual(r.saved.get(h.w), {});
+  assert.deepEqual(r.shared.data.get(ledgerKey).map(e => e.state), ['accepted','accepted','unknown']);
+  assert.match(h.root.textContent, /Check RDT/);
 });
 
 test('Safari protects an interrupted second job and ignores its late response', async t => {
