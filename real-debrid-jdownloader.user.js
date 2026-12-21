@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      8.0.2
+// @version      8.0.3
 // @description  Adds Real-Debrid OAuth and verified RDT controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '8.0.2';
+  const CORE_VERSION = '8.0.3';
   const loader = globalThis.RD_JD_LOADER;
   // Tampermonkey runs the loader, which evaluates this core in the same scope.
   const scriptInfo = () => typeof GM_info !== 'undefined' && GM_info?.script;
@@ -106,6 +106,7 @@
   let processTimer = null;
   let observer;
   let suspended = false;
+  let rdtStale = false;
   let accessGeneration = 0;
 
   let oauthConnectionPromise = null;
@@ -132,6 +133,18 @@
   }
 
   function setPageAccess(allowed) {
+    // The tab stays bound to its startup server, including late replies.
+    // Hide its remote results while a different destination is configured.
+    const stale = Boolean(allowed && rdtBase && !canUseRDT());
+    if (allowed && stale !== rdtStale) {
+      rdtStale = stale;
+      if (panel) {
+        panel.rdtReport = '';
+        panel.notice.hidden = panel.inline.hidden = true;
+      }
+      for (const group of groups.values()) updateGroup(group, false);
+      refreshPanel();
+    }
     const pause = !allowed;
     if (suspended === pause) return;
     suspended = pause;
@@ -876,7 +889,10 @@
       group = { url, pairs: new Set(), rd: '', rdt: '', key: '', pending: false };
       groups.set(url, group);
       if (canShare) {
-        group.ready = Promise.all([fingerprint('rdt:' + url), fingerprint('local:' + url)]).then(([key, localKey]) => {
+        // The loader canonicalizes the base, including its port and subfolder.
+        // Old URL-only RDT records cannot safely be attributed to any server.
+        const remote = rdtBase && fingerprint('rdt:' + rdtBase + '\n' + url);
+        group.ready = Promise.all([remote, fingerprint('local:' + url)]).then(([key, localKey]) => {
           group.key = key;
           group.localKey = localKey;
           if (recent.has(key) || recent.has(localKey)) {
@@ -890,6 +906,7 @@
   }
 
   function rdtState(group) {
+    if (!rdtBase || rdtStale) return '';
     if (group.pending) return 'sending';
     return recent.get(group.key)?.state || group.rdt;
   }
@@ -990,7 +1007,7 @@
   }
 
   function readyToSend(group) {
-    return !['sending', 'accepted', 'unknown'].includes(rdtState(group));
+    return !rdtStale && !['sending', 'accepted', 'unknown'].includes(rdtState(group));
   }
 
   async function sendGroups(batch, { single = null, retry = false, hidden = new Set() } = {}) {
@@ -1042,6 +1059,7 @@
             accepted += job.length;
           } catch (error) {
             if (error.apiCode === 'rejected') result = 'failed';
+            if (!canSend()) return notify(setupHint);
             const advice = result === 'failed' ? ' Retry after correcting the problem.' : ' Check RDT before resending.';
             const progress = jobs.length > 1 ? accepted + ' of ' + batch.length + ' links accepted. Batch stopped. ' : '';
             return notify(progress + error.message + advice, undefined, true);
@@ -1056,6 +1074,7 @@
           finishClaim(claim, result);
         }
       }
+      if (!canSend()) return notify(setupHint);
       notify('RDT accepted ' + accepted + (accepted === 1 ? ' link.' : ' links.'));
     } catch {
       notify('Batch stopped. Review History and RDT before retrying.', undefined, true);
@@ -1540,6 +1559,7 @@
     files: ['Files', 'Reopen unlocked files']
   };
   const rdtLabels = {
+    stale: ['Reload tab', setupHint],
     sending: ['Sending…', 'Sending to RDT'],
     accepted: ['✓ Accepted', 'Accepted by RDT. Send again'],
     failed: ['Retry RDT', 'Retry rejected RDT request'],
@@ -1572,7 +1592,8 @@
 
   function labelButton(button, action, group, compact) {
     const rd = action === 'RD';
-    const state = rd ? (group.files && group.rd !== 'unlocking' ? 'files' : localState(group)) : rdtState(group);
+    const state = rd ? (group.files && group.rd !== 'unlocking' ? 'files' : localState(group))
+      : rdtStale ? 'stale' : rdtState(group);
     const [text, label] = (rd ? rdLabels : rdtLabels)[state] ||
       [compact ? action : rd ? 'Download' : 'Send to RDT', rd ? 'Download locally with Real-Debrid' : 'Send to RDT'];
     if (button.textContent === text && button.dataset.status === state) return;
@@ -1584,8 +1605,9 @@
     button.dataset.status = state;
     button.title = label;
     button.setAttribute('aria-label', label);
-    button.disabled = state === 'sending' || state === 'unlocking';
-    button.setAttribute('aria-busy', String(button.disabled));
+    const busy = state === 'sending' || state === 'unlocking';
+    button.disabled = busy || state === 'stale';
+    button.setAttribute('aria-busy', String(busy));
   }
 
   function renderPair(pair) {
@@ -2107,6 +2129,7 @@
 
     // Re-read after confirmation so a different tab's new request cannot be erased.
     if (!pageAllowed()) return;
+    if (rdtStale && entries.some(entry => entry.action === 'RDT')) return notify(setupHint);
     try {
       const current = canShare ? readRecent() : new Map();
       const before = current.size;
@@ -2428,7 +2451,7 @@
         row.append(label, meta);
         if (box.disabled) {
           const entry = historyEntry(group, panel.local);
-          if (!entry.busy) row.append(resetButton(entry));
+          if (entry.result && !entry.busy) row.append(resetButton(entry));
         }
       } else {
         const actions = element('div', 'actions');
@@ -2496,6 +2519,7 @@
       panel.hint.textContent = 'Reset makes a link available again. Downloads on disk are kept.';
       historyView(body);
     } else linksView(body, selectDefaults);
+    if (rdtStale && view !== 'settings') panel.hint.textContent = setupHint;
     if (refocus) {
       const next = active && [...body.querySelectorAll('button,input,select')].find(item => focusKeys.get(item) === active);
       (next && !next.disabled ? next : panel.tabs.get(view)).focus({ preventScroll: true });

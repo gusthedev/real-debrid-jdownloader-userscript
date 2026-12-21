@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader Loader
 // @namespace    local.real-debrid.jdownloader.loader
-// @version      1.4.3
+// @version      1.4.4
 // @updateURL    https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.example.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.example.user.js
 // @description  Loads the shared Real-Debrid/RDT-Client script with private local configuration.
@@ -241,8 +241,7 @@
         try { GM_saveTab({}); } catch { closeRelay(relay); }
       }
       if (batch && reply?.next && !relay.closed) {
-        relay.next = reply.next;
-        relay.expires = reply.expires;
+        relay.previous = reply;
       } else closeRelay(relay);
       callback();
     }
@@ -261,17 +260,23 @@
       stop = watchPeer(id, until, peers => {
         if (!target) {
           const current = allowedProfile();
+          // A reload keeps the tab handle and fragment but replaces the listener.
+          // Only publish a continuation while its original reply is still present.
+          const previous = relay.previous;
+          const ready = peers.find(peer => peer.step === 'ready' && peer.target);
+          const listening = !previous || (!ready && previous.expires > Date.now() && peers.some(peer =>
+            peer.step === 'done' && peer.target === previous.target && peer.next === previous.next &&
+            peer.expires === previous.expires && peer.status === 200));
           if (current?.rdtBase !== base || excluded(current, new URL(base).hostname) ||
-              relay.tab.closed || (relay.next && Date.now() >= relay.expires)) {
+              relay.tab.closed || !listening) {
             finish(reject);
             return true;
           }
-          const ready = relay.next || peers.find(peer => peer.step === 'ready' && peer.target)?.target;
-          if (!ready) return false;
+          if (!previous && !ready) return false;
           try {
             const links = probe ? null : JSON.parse(request.data).links;
             if (!probe && (request.data !== ddlBody(links) || !stillValid())) return finish(reject);
-            target = ready;
+            target = previous?.next || ready.target;
             GM_saveTab({ id, target, step: 'send', base, until, links, batch: Boolean(batch) });
           } catch { finish(reject); }
           return false;
