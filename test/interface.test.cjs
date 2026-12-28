@@ -427,20 +427,79 @@ test('an old loader without the lookup API keeps its existing reload notice and 
   assert.equal(h.requests.length, 0);
 });
 
-test('a later reinstall supersedes an older release even on downgrade or delayed notifications', async t => {
+test('a verified downgrade moves the reload notice to the tab still running the higher version', async t => {
   const shared = liveStorage();
+  shared.data.set(publishedKey, {version: '1.3.3', lastAttempt: Date.now()});
   const start = (v, stamp) => page(t, sample, shared, { script: loader, info: loaderInfo(v, stamp) });
   const old = await start('1.3.2', 100);
   old.menus.get('Downloader settings and diagnostics')();
-  await start('1.3.3', 200);
+  const higher = await start('1.3.3', 200);
+  higher.menus.get('Downloader settings and diagnostics')();
+  const field = higher.get('section select');
+  field.focus();
   const outdated = shared.data.get(loaderKey);
   assert.match(old.get('section').textContent, /Loader 1\.3\.3 installed/);
   const restored = await start('1.3.2', 300);
   restored.menus.get('Downloader settings and diagnostics')();
+  const text = () => higher.get('section').textContent;
+  assert.match(text(), /Loader 1\.3\.3 · Active core/);
+  assert.match(text(), /Loader 1\.3\.2 installed · Reload this tab/);
+  assert.doesNotMatch(text(), /1\.3\.3 available/);
+  assert.equal(higher.root.activeElement, field);
   await start('1.3.3', 200);
-  shared.listeners.find(l => l.key === loaderKey && l.w === old.w).callback(loaderKey, null, outdated, true);
-  for (const tab of [restored, old]) assert.doesNotMatch(tab.get('section').textContent, /installed|Reload/);
+  for (const listener of shared.listeners.filter(l => l.key === loaderKey)) {
+    listener.callback(loaderKey, null, outdated, true);
+  }
+  for (const tab of [restored, old]) {
+    assert.doesNotMatch(tab.get('section').textContent, /installed|Reload/);
+    assert.match(tab.get('section').textContent, /Loader 1\.3\.3 available/);
+  }
+  assert.match(text(), /Loader 1\.3\.2 installed · Reload this tab/);
   assert.deepEqual(shared.data.get(loaderKey), { version: '1.3.2', lastModified: 300 });
+  await start('1.3.3', 400);
+  assert.doesNotMatch(text(), /installed|Reload/);
+  assert.equal(higher.requests.length + old.requests.length + restored.requests.length, 0);
+});
+
+test('live Tampermonkey metadata can verify a downgrade even when a manual release check fails', async t => {
+  const h = await loaderPage(t);
+  h.menus.get('Downloader settings and diagnostics')();
+  await waitForRelay(() => h.requests.length === 1);
+  h.respond(h.requests[0], '1.3.3');
+  await tick();
+  const text = () => h.get('section').textContent;
+  assert.match(text(), /Published loader 1\.3\.3/);
+  assert.doesNotMatch(text(), /installed|Reload/);
+  for (const lastModified of [undefined, 0, 90, 100, 200]) {
+    h.w.GM_info.script = { version:'1.3.3', lastModified };
+    h.w.dispatchEvent(new h.w.Event('focus'));
+    assert.equal(text().includes('Loader 1.3.3 installed · Reload this tab'), lastModified === 200);
+  }
+  h.click(h.action('Check loader now'));
+  await waitForRelay(() => h.requests.length === 2);
+  h.requests[1].onerror();
+  await tick();
+  assert.match(text(), /Loader check failed/);
+  assert.match(text(), /Loader 1\.3\.4 · Active core/);
+  assert.match(text(), /Loader 1\.3\.3 installed · Reload this tab/);
+  assert.equal(h.requests.length, 2);
+});
+
+test('a lower saved loader requires two valid installation dates and a later install', async t => {
+  const shared = liveStorage();
+  shared.data.set(publishedKey, { version:'1.4.4', lastAttempt:Date.now() });
+  const open = stamp => page(t, sample, shared, { script:loader, info:loaderInfo('1.4.4', stamp) });
+  const dated = await open(200);
+  const undated = await open();
+  for (const tab of [dated, undated]) tab.menus.get('Downloader settings and diagnostics')();
+  for (const lastModified of [undefined, -1, '300', 100, 200, 300]) {
+    shared.data.set(loaderKey, {version:'1.4.3', lastModified});
+    for (const tab of [dated, undated]) {
+      tab.d.dispatchEvent(new tab.w.Event('visibilitychange'));
+      assert.equal(tab.get('section').textContent.includes('Reload this tab'), tab === dated && lastModified === 300);
+    }
+  }
+  assert.equal(dated.requests.length + undated.requests.length, 0);
 });
 
 test('Settings rechecks missed loader changes on resume and ignores unusable release data', async t => {
