@@ -19,6 +19,12 @@ const storage = () => ({
   listeners: []
 });
 
+async function waitUntil(ready) {
+  const deadline = Date.now() + 2000;
+  while (!ready() && Date.now() < deadline) await wait(10);
+  assert.ok(ready(), 'Timed out waiting for ' + ready);
+}
+
 function holdDelay(h, delay) {
   const timeout = h.w.setTimeout.bind(h.w);
   let resume;
@@ -64,6 +70,11 @@ async function page(t, markup = sample, shared = storage(), { crypto = webcrypto
     assert.ok(handlers.has(button), 'expected an interactive control');
     handlers.get(button)({isTrusted:true, currentTarget:button, stopPropagation(){}, preventDefault(){}});
   };
+  const prevented = link => {
+    let blocked = false;
+    handlers.get(link)({ isTrusted: true, currentTarget: link, preventDefault() { blocked = true; } });
+    return blocked;
+  };
   const key = (code, target = d.body) => handlers.get(w)({
     isTrusted:true, target, code, altKey:true, shiftKey:true, preventDefault(){}
   });
@@ -102,10 +113,10 @@ async function page(t, markup = sample, shared = storage(), { crypto = webcrypto
   const get = s => root.querySelector(s);
   const action = text => [...root.querySelectorAll('button')].find(b => b.textContent === text);
   const useRDT = () => menus.get('Send all supported page links to RDT')();
-  const rdt = () => d.querySelector(controls + ' button:last-child');
+  const rdt = () => d.querySelector(controls + ' button + button');
   const rd = () => d.querySelector(controls + ' button:first-child');
   const respond = (request, responseText = jobResponse) => request.onload({ status:200, responseText, finalUrl:request.url });
-  return { w, d, requests, prompts, menus, popups, root, get, action, click, key, rdt, rd, respond, shared, useRDT };
+  return { w, d, prevented, requests, prompts, menus, popups, root, get, action, click, key, rdt, rd, respond, shared, useRDT };
 }
 
 test('copied rows, detached controls, moves, and unsupported substitutions reconcile without orphan buttons', async t => {
@@ -173,7 +184,7 @@ test('inline send coordinates with repeated links and other tabs, retaining only
   assert.equal(a.requests.length, 0, 'scripts cannot trigger privileged sends');
   a.click(a.rdt());
   assert.ok([...a.d.querySelectorAll(controls + ' button:last-child')].every(x => x.disabled));
-  await wait(160);
+  await waitUntil(() => a.requests.length > 0);
   assert.equal(a.requests.length, 1);
   assert.equal(b.rdt().disabled, true);
   a.respond(a.requests[0]);
@@ -200,7 +211,7 @@ test('selection excludes hidden rows, groups duplicates and rechecks before send
   boxes[1].click();
   assert.equal(h.get('.primary').textContent, 'Send 1 to RDT');
   h.click(h.get('.primary'));
-  await wait(155);
+  await waitUntil(() => h.requests.length > 0);
   assert.equal(h.requests.length, 1);
   assert.equal(JSON.parse(h.requests[0].data).links, 'https://files.example/item?t=opaque#part');
   h.respond(h.requests[0]);
@@ -218,12 +229,12 @@ test('selection excludes hidden rows, groups duplicates and rechecks before send
 test('timeouts are uncertain, rejected requests are retryable, and failures never imply success', async t => {
   const h = await page(t);
   h.click(h.rdt());
-  await wait(160);
+  await waitUntil(() => h.requests.length > 0);
   h.requests[0].onload({status:403});
   await tick();
   assert.equal(h.rdt().textContent, 'Retry RDT');
   h.click(h.rdt());
-  await wait(160);
+  await waitUntil(() => h.requests.length > 1);
   h.requests[1].ontimeout();
   await tick();
   assert.equal(h.rdt().textContent, 'Check RDT');
@@ -254,7 +265,7 @@ test('Settings keeps each tab’s loader and active core separate from shared up
   // Trigger the hourly check in a third page. No live repository or network.
   shared.data.set(prefix + 'lastAttempt.v1', 0);
   const c = await page(t, sample, shared, { script: loader });
-  await wait(150);
+  await waitUntil(() => c.requests.length > 0);
   assert.equal(c.requests.length, 1);
   assert.match(c.requests[0].url, /^https:\/\/api\.github\.com\//);
   c.key('KeyJ');
@@ -289,7 +300,7 @@ test('one tab finds a published loader in Settings and only reports installation
   h.click(h.action('Settings'));
   const field = h.get('section select');
   field.focus();
-  await wait(140);
+  await waitUntil(() => h.requests.length > 0);
   assert.equal(h.requests.length, 1);
   assert.match(h.requests[0].url, /\/loader-version\.txt\?ref=main$/);
   h.respond(h.requests[0], '1.3.10\n');
@@ -319,7 +330,7 @@ test('Settings shares hourly checks, allows a manual refresh, and retains the la
   const settings = tab => tab.menus.get('Downloader settings and diagnostics')();
   settings(a);
   settings(b);
-  await wait(145);
+  await waitUntil(() => a.requests.length + b.requests.length > 0);
   assert.equal(a.requests.length + b.requests.length, 1);
   const first = a.requests[0] || b.requests[0];
   a.respond(first, '1.3.4');
@@ -333,13 +344,13 @@ test('Settings shares hourly checks, allows a manual refresh, and retains the la
   assert.equal(a.requests.length + b.requests.length, 1);
   a.click(a.action('Check loader now'));
   assert.ok(a.action('Check loader now').disabled);
-  await wait(140);
+  await waitUntil(() => a.requests.length + b.requests.length === 2);
   a.respond(a.requests.at(-1), '1.4.0');
   await tick();
   assert.match(b.get('section').textContent, /Loader 1\.4\.0 available/);
   shared.data.get(publishedKey).lastAttempt -= 3600_000;
   settings(b);
-  await wait(140);
+  await waitUntil(() => a.requests.length + b.requests.length === 3);
   assert.equal(a.requests.length + b.requests.length, 3);
   b.requests.at(-1).onerror();
   await tick();
@@ -363,7 +374,7 @@ test('loader checks respect a new exclusion and ignore stale responses after ano
   shared.data.set(profileKey, approved);
   h.w.dispatchEvent(new h.w.Event('focus'));
   open();
-  await wait(140);
+  await waitUntil(() => h.requests.length > 0);
   assert.equal(h.requests.length, 1);
   h.w.GM_setValue(publishedKey, { version:'2.0.0', lastAttempt:Date.now() });
   h.respond(h.requests[0], '1.3.5');
@@ -464,7 +475,7 @@ test('a verified downgrade moves the reload notice to the tab still running the 
 test('live Tampermonkey metadata can verify a downgrade even when a manual release check fails', async t => {
   const h = await loaderPage(t);
   h.menus.get('Downloader settings and diagnostics')();
-  await waitForRelay(() => h.requests.length === 1);
+  await waitUntil(() => h.requests.length === 1);
   h.respond(h.requests[0], '1.3.3');
   await tick();
   const text = () => h.get('section').textContent;
@@ -476,7 +487,7 @@ test('live Tampermonkey metadata can verify a downgrade even when a manual relea
     assert.equal(text().includes('Loader 1.3.3 installed · Reload this tab'), lastModified === 200);
   }
   h.click(h.action('Check loader now'));
-  await waitForRelay(() => h.requests.length === 2);
+  await waitUntil(() => h.requests.length === 2);
   h.requests[1].onerror();
   await tick();
   assert.match(text(), /Loader check failed/);
@@ -623,7 +634,7 @@ test('multiple results retain filenames, size and safe destinations and can be r
   const shared = localStorageFixture();
   const h = await page(t, sample, shared);
   h.click(h.rd());
-  await wait(180);
+  await waitUntil(() => h.requests.length > 0);
   h.popups[0].document.body.replaceChildren = () => { throw new Error('popup unavailable'); };
   h.respond(h.requests[0], JSON.stringify([
     {download:'https://files.example/1',filename:'<b>Track</b>',filesize:1048576},
@@ -648,7 +659,7 @@ test('two near-simultaneous clicks in different tabs produce one POST with share
   const b = await page(t, sample, shared);
   a.click(a.rdt());
   b.click(b.rdt());
-  await wait(180);
+  await waitUntil(() => a.requests.length + b.requests.length > 0);
   const submitted = [...a.requests, ...b.requests];
   assert.equal(submitted.length, 1);
   a.respond(submitted[0]);
@@ -661,7 +672,7 @@ test('abandoned sends become uncertain, then expire, without an automatic retry'
   const shared = storage();
   const a = await page(t, sample, shared);
   a.click(a.rdt());
-  await wait(160);
+  await waitUntil(() => a.requests.length > 0);
   const claim = shared.data.get('rdJd.recent.v1')[0];
   assert.equal(claim.state, 'sending');
   claim.busyUntil = Date.now() - 1;
@@ -682,7 +693,7 @@ test('independent files become separate jobs preserving distinct signatures and 
   await h.useRDT();
   h.click(h.get('.primary'));
   for (const [n, tail] of ['opaque#part', 'other#part', 'opaque#different'].entries()) {
-    await wait(160);
+    await waitUntil(() => h.requests.length > n);
     assert.equal(h.requests.length, n + 1);
     assert.equal(JSON.parse(h.requests[n].data).links, 'https://files.example/item?t=' + tail);
     h.respond(h.requests[n]);
@@ -751,7 +762,7 @@ test('archive paths: matching parents ignore query and fragment differences and 
   assert.equal(h.get('.bundle .warn'), null);
   assert.equal(h.root.querySelectorAll('.row input:checked').length, 2);
   h.click(h.get('footer .primary'));
-  await wait(180);
+  await waitUntil(() => h.requests.length > 0);
   assert.equal(h.requests.length, 1);
   assert.deepEqual(JSON.parse(h.requests[0].data).links.split('\r\n'), urls);
   h.respond(h.requests[0]);
@@ -779,7 +790,7 @@ test('archive paths: per-file IDs keep one ordered bundle per mirror and a confi
   assert.match(first.textContent, /one.example · 2 parts/);
   h.click(first.querySelector('.primary'));
   assert.match(h.prompts.at(-1), /different folders/i);
-  await wait(180);
+  await waitUntil(() => h.requests.length > 0);
   assert.equal(h.requests.length, 1);
   assert.deepEqual(JSON.parse(h.requests[0].data).links.split('\r\n'), [path('one', 1), path('one', 2)]);
   h.respond(h.requests[0]);
@@ -800,7 +811,7 @@ test('archive paths: confirmed local downloads keep per-file IDs, signed URLs an
   assert.match(h.prompts[0], /different folders/i);
   assert.doesNotMatch(h.prompts[0], /sig=|id-/);
   assert.equal(h.popups.length, 1);
-  await wait(180);
+  await waitUntil(() => h.requests.length > 0);
   for (const [index, url] of urls.entries()) {
     const request = h.requests[index];
     assert.equal(new URLSearchParams(request.data).get('link'), url);
@@ -841,7 +852,7 @@ test('one-click host batch orders only its five parts across mirrored .rar.html 
   assert.equal(h.get('footer .primary').textContent, 'Send 5 to RDT');
   assert.ok([...h.root.querySelectorAll('.row input:checked')].every(input => input.closest('.row').textContent.includes('two.example')));
   h.click(h.get('.bundle .primary'));
-  await wait(180);
+  await waitUntil(() => h.requests.length > 0);
   assert.equal(h.requests.length, 1);
   assert.match(h.prompts[0], /one.example/);
   const urls = JSON.parse(h.requests[0].data).links.split('\r\n');
@@ -863,7 +874,7 @@ test('gaps, repeated part numbers and unrelated archives stay separate on the sa
   assert.equal(ambiguous.querySelector('.primary'), null);
   assert.match(complete.textContent, /Other/);
   h.click(complete.querySelector('.primary'));
-  await wait(170);
+  await waitUntil(() => h.requests.length > 0);
   const values = JSON.parse(h.requests[0].data).links;
   assert.match(values, /Other.part1.rar\r\n.*Other.part2.rar/);
   assert.doesNotMatch(values, /Studio|Ambiguous/);
@@ -881,6 +892,7 @@ test('volume groups skip hidden links and warn when another mirror has more part
   await h.useRDT();
   const [a,b] = h.root.querySelectorAll('.bundle');
   assert.equal(a.querySelector('.primary').textContent, 'Send 2');
+  assert.match(a.textContent, /Shortcuts skip hidden parts 2/);
   assert.match(b.textContent, /Missing 3/);
   h.w.confirm = () => false;
   h.click(a.querySelector('.primary'));
@@ -890,12 +902,13 @@ test('volume groups skip hidden links and warn when another mirror has more part
 test('local is the default and a single mirror uses one tab, ordered files and zero RDT requests', async t => {
   const shared = localStorageFixture(['one.example','two.example']);
   const h = await page(t, archive('one.example', [3,1,2], '.html') + archive('two.example', [1,2,3], ''), shared);
+  const advance = holdDelay(h, 650);
   h.key('KeyJ');
   assert.equal(h.get('.destination select').value, 'local');
   assert.equal(h.get('.bundle .primary').textContent, 'Download 3');
   h.click(h.get('.bundle .primary'));
   assert.equal(h.popups.length, 1);
-  await wait(180);
+  await waitUntil(() => h.requests.length > 0);
   for (let n = 1; n <= 3; n++) {
     const request = h.requests[n-1];
     assert.equal(new URL(request.url).pathname, '/rest/1.0/unrestrict/link');
@@ -905,7 +918,7 @@ test('local is the default and a single mirror uses one tab, ordered files and z
     else h.respond(request, JSON.stringify({ download:'https://direct.example/item' + n, filename:'Part '+n }));
     await tick();
   }
-  await wait(720);
+  await advance();
   const doc = h.popups[0].document;
   assert.equal(h.requests.length, 3);
   assert.equal(h.popups.length, 1);
@@ -916,7 +929,7 @@ test('local is the default and a single mirror uses one tab, ordered files and z
   assert.equal(h.get('.bundle .primary').textContent, 'Download 1');
   assert.doesNotMatch(JSON.stringify([...h.shared.data]), /direct.example/);
   h.click(h.get('.bundle .primary'));
-  await wait(180);
+  await waitUntil(() => h.requests.length === 4);
   assert.match(new URLSearchParams(h.requests.at(-1).data).get('link'), /part2\.rar/);
   h.respond(h.requests.at(-1), JSON.stringify({ download:'https://direct.example/item2' }));
   await tick();
@@ -930,7 +943,7 @@ test('local is the default and a single mirror uses one tab, ordered files and z
 test('switching destinations keeps the selected mirror and does not mix delivery states', async t => {
   const h = await page(t);
   h.click(h.rdt());
-  await wait(165);
+  await waitUntil(() => h.requests.length > 0);
   h.respond(h.requests[0]);
   await tick();
   h.key('KeyS');
@@ -947,9 +960,10 @@ test('closing local results stops remaining requests and releases unrequested pa
   shared.data.set('rdOauthAccessTokenExpiresAt', Date.now() + 600000);
   const links = archive('files.example', [1,2], '');
   const h = await page(t, links, shared);
+  const advance = holdDelay(h, 650);
   h.key('KeyS');
   h.click(h.get('footer .primary'));
-  await wait(175);
+  await waitUntil(() => h.requests.length > 0);
   for (const i of [1,2]) {
     h.respond(h.requests[i-1], JSON.stringify({ download: 'https://direct.example/item' + i }));
     await tick();
@@ -957,7 +971,7 @@ test('closing local results stops remaining requests and releases unrequested pa
   const popup = h.popups[0];
   assert.equal(popup.document.querySelectorAll('iframe').length, 1);
   popup.closed = true;
-  await wait(700);
+  await advance();
   assert.equal(popup.document.querySelectorAll('iframe').length, 1);
   const other = await page(t, links, shared);
   await wait(30);
@@ -965,7 +979,7 @@ test('closing local results stops remaining requests and releases unrequested pa
   assert.equal(other.get('footer .primary').textContent, 'Download 1 locally');
   assert.match(other.get('.row input:checked').closest('.row').textContent, /part2/);
   h.click(h.action('Resume 1'));
-  await wait(175);
+  await waitUntil(() => h.popups[1]?.document.querySelector('iframe'));
   assert.equal(h.requests.length, 2, 'reuse the original unlock');
   assert.deepEqual([...h.popups[1].document.querySelectorAll('iframe')].map(frame => frame.src),
     ['https://direct.example/item2']);
@@ -983,7 +997,7 @@ test('the account cannot change during local reservation or while unlocking the 
   await wait(175);
   assert.equal(h.requests.length, 0);
   h.click(h.get('.bundle .primary'));
-  await wait(175);
+  await waitUntil(() => h.requests.length > 0);
   h.respond(h.requests[0], JSON.stringify({ download: 'https://direct.example/item1' }));
   await tick();
   h.shared.data.set('rdOauthSessionGeneration', 'second-sign-in');
@@ -1047,7 +1061,7 @@ function resultsNavigation(h) {
 async function unlockPair(h, action = 'Download 2') {
   h.key('KeyJ');
   h.click(h.action(action));
-  await wait(170);
+  await waitUntil(() => h.requests.length > 0);
   for (const n of [1,2]) {
     h.respond(h.requests[n-1], JSON.stringify({download: 'https://direct.example/' + n + '?sig=abc#part'}));
     await tick();
@@ -1056,11 +1070,13 @@ async function unlockPair(h, action = 'Download 2') {
 
 test('Safari batch waits for the new document, revokes its URL and dispatches both files in order', async t => {
   const h = await page(t, archive('files.example', [2,1], ''), localStorageFixture());
+  const advance = holdDelay(h, 650);
   const nav = resultsNavigation(h);
   await unlockPair(h);
   assert.deepEqual(nav.revoked, []);
   nav.commit();
-  await wait(780);
+  await waitUntil(() => nav.popup.document.querySelector('iframe'));
+  await advance();
   assert.deepEqual(nav.revoked, [nav.url]);
   assert.deepEqual([...nav.popup.document.querySelectorAll('iframe')].map(frame => frame.src),
     ['https://direct.example/1?sig=abc#part', 'https://direct.example/2?sig=abc#part']);
@@ -1094,7 +1110,7 @@ test('changing a source URL between local download requests stops the batch and 
   second.href = original;
   await tick();
   h.click(h.action('Resume 1'));
-  await wait(175);
+  await waitUntil(() => h.popups[1]?.document.querySelector('iframe'));
   assert.equal(h.requests.length, 2);
   assert.deepEqual([...h.popups[1].document.querySelectorAll('iframe')].map(frame => frame.src),
     ['https://direct.example/2?sig=abc#part']);
@@ -1129,13 +1145,14 @@ test('an interrupted Download Again can resume without repeating the first file 
   const shared = localStorageFixture();
   const second = protect(shared, 'https://files.example/file/id/Studio.Session.part2.rar');
   const h = await page(t, archive('files.example', [1,2], ''), shared);
+  const advance = holdDelay(h, 650);
   await wait(30);
   await unlockPair(h, 'Download Again');
   h.popups[0].closed = true;
-  await wait(720);
+  await advance();
   assert.deepEqual(shared.data.get(ledgerKey).find(entry => entry.key === second.key), second);
   h.click(h.action('Resume 1'));
-  await wait(170);
+  await waitUntil(() => h.popups[1]?.document.querySelector('iframe'));
   assert.equal(h.requests.length, 2);
   assert.deepEqual([...h.popups[1].document.querySelectorAll('iframe')].map(frame => frame.src),
     ['https://direct.example/2?sig=abc#part']);
@@ -1146,9 +1163,10 @@ test('an interrupted Download Again can resume without repeating the first file 
 test('Resume protects a newer request from a different tab even if the panel is stale', async t => {
   const shared = localStorageFixture();
   const h = await page(t, archive('files.example', [1,2], ''), shared);
+  const advance = holdDelay(h, 650);
   await unlockPair(h);
   h.popups[0].closed = true;
-  await wait(720);
+  await advance();
   const newer = protect(shared, 'https://files.example/file/id/Studio.Session.part2.rar', {owner:'newer'});
   h.click(h.action('Resume 1'));
   await tick();
@@ -1159,9 +1177,10 @@ test('Resume protects a newer request from a different tab even if the panel is 
 
 test('resuming a multi-file source skips sent URLs even if another source returned the same file', async t => {
   const h = await page(t, archive('files.example', [2,1], ''), localStorageFixture());
+  const advance = holdDelay(h, 650);
   h.key('KeyJ');
   h.click(h.action('Download 2'));
-  await wait(170);
+  await waitUntil(() => h.requests.length > 0);
   const files = [1,2].map(n => ({download:'https://direct.example/' + n}));
   h.respond(h.requests[0], JSON.stringify(files));
   await tick();
@@ -1170,10 +1189,10 @@ test('resuming a multi-file source skips sent URLs even if another source return
   const first = h.popups[0];
   assert.equal(first.document.querySelector('iframe').src, files[0].download);
   first.closed = true;
-  await wait(720);
-  assert.equal(h.shared.data.get(ledgerKey).length, 1);
+  await advance();
+  assert.deepEqual(h.shared.data.get(ledgerKey).map(e => e.state).sort(), ['accepted', 'unknown']);
   h.click(h.action('Resume 1'));
-  await wait(175);
+  await waitUntil(() => h.popups[1]?.document.querySelector('iframe'));
   assert.deepEqual([...h.popups[1].document.querySelectorAll('iframe')].map(frame => frame.src), [files[1].download]);
   assert.equal(h.requests.length, 2);
   assert.equal(h.shared.data.get(ledgerKey).length, 2);
@@ -1257,7 +1276,7 @@ test('History clears in-page file results and releases a batch immediately witho
   const h = await page(t, archive('files.example', [1,2], ''), shared);
   h.key('KeyJ');
   h.click(h.get('.bundle .primary'));
-  await wait(165);
+  await waitUntil(() => h.requests.length > 0);
   h.click(h.action('History'));
   assert.equal(h.action('Clear History').disabled, true);
   assert.equal(h.action('Reset'), undefined);
@@ -1282,7 +1301,7 @@ test('History refuses stale confirmations and failed storage writes without losi
   const shared = storage();
   const h = await page(t, sample, shared);
   h.click(h.rdt());
-  await wait(165);
+  await waitUntil(() => h.requests.length > 0);
   h.respond(h.requests[0]);
   await tick();
   h.key('KeyJ');
@@ -1351,7 +1370,7 @@ test('Download Again repeats all 14 parts of one mirror in order, including the 
   assert.doesNotMatch(h.prompts[0], /sig=|id-|two\.example/);
   assert.equal(h.popups.length, 1);
   assert.equal(h.action('Download Again'), undefined, 'cannot repeat while in flight');
-  await wait(175);
+  await waitUntil(() => h.requests.length > 0);
   for (const [i, url] of first.entries()) {
     const request = h.requests[i];
     assert.equal(new URL(request.url).pathname, '/rest/1.0/unrestrict/link');
@@ -1359,7 +1378,7 @@ test('Download Again repeats all 14 parts of one mirror in order, including the 
     h.respond(request, JSON.stringify({download: 'https://direct.example/' + i}));
     await tick();
   }
-  for (let i = 0; i < 100 && !h.action('Download Again'); i++) await wait(20);
+  await waitUntil(() => h.action('Download Again'));
   assert.equal(h.requests.length, 14);
   assert.equal(h.popups.length, 1);
   assert.deepEqual([...h.popups[0].document.querySelectorAll('iframe')].map(x => x.src),
@@ -1424,13 +1443,13 @@ test('Download Again preserves previous protection on blocked popups, interrupte
   assert.deepEqual(shared.data.get(ledgerKey), [original]);
   h.w.open = open;
   h.click(h.action('Download Again'));
-  await wait(165);
+  await waitUntil(() => h.requests.length > 0);
   h.popups[0].closed = true;
   h.respond(h.requests[0], JSON.stringify({download:'https://direct.example/first'}));
   await tick();
   assert.deepEqual(shared.data.get(ledgerKey), [original]);
   h.click(h.action('Download Again'));
-  await wait(165);
+  await waitUntil(() => h.requests.length > 1);
   h.requests[1].onload({status:404, responseText:'{"error":"unavailable"}'});
   await tick();
   h.respond(h.requests[2], JSON.stringify({download:'https://direct.example/second'}));
@@ -1456,7 +1475,7 @@ test('a long local batch renews only its own active reservations and clears the 
   };
   a.key('KeyJ');
   a.click(a.get('.bundle .primary'));
-  await wait(170);
+  await waitUntil(() => a.requests.length > 0);
   const now = Date.now();
   const before = shared.data.get(ledgerKey)[0].busyUntil;
   const other = protect(shared, 'https://files.example/file/id/Studio.Session.part2.rar', {owner:'other'});
@@ -1569,7 +1588,7 @@ test('live exclusion during OAuth refresh keeps rotated credentials but prevents
   const shared = refreshingStorage();
   const h = await page(t, sample, shared, { script: loader });
   h.click(h.rd());
-  await wait(175);
+  await waitUntil(() => h.requests.length > 0);
   assert.match(h.requests[0].url, /oauth\/v2\/token/);
   shared.data.set(profileKey, blocked);
   h.respond(h.requests[0], JSON.stringify({ access_token: 'fresh', refresh_token: 'rotated', expires_in: 3600 }));
@@ -1589,7 +1608,7 @@ test('live endpoint change during reservation never reroutes a RDT send or marks
   assert.equal(h.requests.length, 0);
   assert.equal(shared.data.get(ledgerKey)?.length || 0, 0);
   h.click(h.rd());
-  await wait(170);
+  await waitUntil(() => h.requests.length > 0);
   assert.match(h.requests[0].url, /unrestrict\/link/);
   h.respond(h.requests[0], JSON.stringify([{download:'https://direct.example/a'}, {download:'https://direct.example/b'}]));
   await tick();
@@ -1602,7 +1621,7 @@ test('RDT history follows the approved base URL while local protection survives 
   const local = protect(shared, 'https://files.example/item?t=opaque#part');
   const a = await open();
   a.click(a.rdt());
-  await waitForRelay(() => a.requests.length === 1);
+  await waitUntil(() => a.requests.length === 1);
   a.respond(a.requests[0]);
   await tick();
   const original = shared.data.get(ledgerKey).find(entry => entry.key !== local.key);
@@ -1610,14 +1629,14 @@ test('RDT history follows the approved base URL while local protection survives 
   for (const rdtBase of ['https://rdt.invalid/other/', 'https://rdt.invalid:8181/', 'https://new.invalid/']) {
     shared.data.set(profileKey, { ...approved, rdtBase, authorizedHost: new URL(rdtBase).hostname });
     const b = await open();
-    await waitForRelay(() => b.rd().textContent === '✓ Requested');
+    await waitUntil(() => b.rd().textContent === '✓ Requested');
     assert.equal(b.rdt().textContent, 'Send to RDT', rdtBase);
     b.key('KeyJ');
     b.click(b.action('History'));
     assert.equal(b.root.querySelectorAll('.row').length, 1);
     assert.ok(b.get('[aria-label^="Reset local"]'));
     b.click(b.rdt());
-    await waitForRelay(() => b.requests.length === 1);
+    await waitUntil(() => b.requests.length === 1);
     assert.equal(b.requests[0].url, rdtBase + 'Api/Torrents/UploadDdlLinks');
     b.respond(b.requests[0]);
     await tick();
@@ -1627,7 +1646,7 @@ test('RDT history follows the approved base URL while local protection survives 
   }
   shared.data.set(profileKey, { ...approved, rdtBase:'https://RDT.invalid:443' });
   const same = await open();
-  await waitForRelay(() => same.rd().textContent === '✓ Requested');
+  await waitUntil(() => same.rd().textContent === '✓ Requested');
   assert.equal(same.rdt().textContent, '✓ Accepted');
   assert.equal(same.requests.length, 0);
 });
@@ -1639,7 +1658,7 @@ test('unscoped RDT history expires without being attributed to a server or chang
   const old = { ...local, key:createHash('sha256').update('rdt:' + url).digest('hex') };
   shared.data.set(ledgerKey, [local, old]);
   const h = await page(t, sample, shared, {script:loader});
-  await waitForRelay(() => h.rd().textContent === '✓ Requested');
+  await waitUntil(() => h.rd().textContent === '✓ Requested');
   await h.useRDT();
   assert.equal(h.get('footer .primary').textContent, 'Send 1 to RDT');
   assert.equal(h.rdt().textContent, 'Send to RDT');
@@ -1654,7 +1673,7 @@ test('a changed server during Clear History preserves the original result until 
   const shared = liveStorage();
   const entry = protect(shared, 'https://files.example/item?t=opaque#part', {local:false});
   const h = await page(t, sample, shared, {script:loader});
-  await waitForRelay(() => h.rdt().textContent === '✓ Accepted');
+  await waitUntil(() => h.rdt().textContent === '✓ Accepted');
   h.key('KeyJ');
   h.click(h.action('History'));
   h.w.confirm = () => {
@@ -1676,7 +1695,7 @@ test('a late response stays with the original server and stale tabs hide its res
   const shared = liveStorage();
   const a = await page(t, sample, shared, {script:loader});
   a.click(a.rdt());
-  await waitForRelay(() => a.requests.length === 1);
+  await waitUntil(() => a.requests.length === 1);
   const other = { ...approved, rdtBase:'https://rdt.invalid/two/' };
   shared.data.set(profileKey, other);
   a.w.dispatchEvent(new a.w.Event('pageshow'));
@@ -1691,14 +1710,14 @@ test('a late response stays with the original server and stale tabs hide its res
   await b.useRDT();
   assert.equal(b.get('footer .primary').textContent, 'Send 1 to RDT');
   b.click(b.get('footer .primary'));
-  await waitForRelay(() => b.requests.length === 1);
+  await waitUntil(() => b.requests.length === 1);
   b.requests[0].ontimeout();
   await tick();
   assert.equal(b.rdt().textContent, 'Check RDT');
   b.w.GM_setValue(profileKey, approved);
   assert.equal(a.rdt().textContent, '✓ Accepted');
   const c = await page(t, sample, shared, {script:loader});
-  await waitForRelay(() => c.rdt().textContent === '✓ Accepted');
+  await waitUntil(() => c.rdt().textContent === '✓ Accepted');
   assert.deepEqual(shared.data.get(ledgerKey).map(e => e.state), ['accepted','unknown']);
   assert.equal(a.requests.length, 1);
 });
@@ -1707,7 +1726,7 @@ test('live exclusion after RDT dispatch keeps the actual delivery result and doe
   const shared = liveStorage();
   const h = await page(t, sample, shared, { script: loader });
   h.click(h.rdt());
-  await wait(170);
+  await waitUntil(() => h.requests.length > 0);
   assert.equal(h.requests.length, 1);
   shared.data.set(profileKey, blocked);
   h.w.dispatchEvent(new h.w.Event('pageshow'));
@@ -1722,7 +1741,7 @@ test('live re-enable during refresh cannot revive the original unlock', async t 
   const shared = refreshingStorage();
   const h = await page(t, sample, shared, { script: loader });
   h.click(h.rd());
-  await wait(175);
+  await waitUntil(() => h.requests.length > 0);
   assert.match(h.requests[0].url, /oauth\/v2\/token/);
   for (const value of [blocked, approved]) {
     shared.data.set(profileKey, value);
@@ -1734,7 +1753,7 @@ test('live re-enable during refresh cannot revive the original unlock', async t 
   assert.equal(shared.data.get('rdOauthRefreshToken'), 'rotated');
   assert.equal(shared.data.get(ledgerKey).length, 0);
   h.click(h.rd());
-  await wait(175);
+  await waitUntil(() => h.requests.length > 1);
   assert.equal(h.requests[1].headers.Authorization, 'Bearer fresh');
   h.requests[1].onerror();
   await tick();
@@ -1767,7 +1786,7 @@ test('live endpoint edits and unrelated exclusions leave a local batch in progre
   h.w.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 650 ? 0 : ms, ...args);
   h.key('KeyJ');
   h.click(h.action('Download 2'));
-  await wait(175);
+  await waitUntil(() => h.requests.length > 0);
   shared.data.set(profileKey, { ...approved, rdtBase: 'https://rdt.invalid/new/', excludedDomains: ['another.example'] });
   h.w.dispatchEvent(new h.w.Event('focus'));
   for (const n of [1, 2]) {
@@ -1971,7 +1990,7 @@ test('resuming a frozen results tab cannot repeat a part claimed by another tab'
   b.key('KeyS');
   b.get('.row input').click(); // Only part 2 is present here.
   b.click(b.get('footer .primary'));
-  await wait(175);
+  await waitUntil(() => b.requests.length > 0);
   b.respond(b.requests[0], JSON.stringify({download:'https://direct.example/2?sig=abc#part'}));
   await tick();
   const dispatched = tab => [...tab.popups[0].document.querySelectorAll('iframe')].map(f => f.src);
@@ -1994,7 +2013,7 @@ test('Files completes the paused claim without leaving Resume available', async 
   await tick();
   const results = h.popups[1].document;
   h.click(results.querySelector('button'));
-  await wait(170);
+  await waitUntil(() => results.querySelector('iframe'));
   assert.equal(results.querySelector('iframe').src, 'https://direct.example/2?sig=abc#part');
   assert.equal(h.action('Resume 1'), undefined);
   assert.deepEqual(shared.data.get(ledgerKey).map(e => e.state), ['accepted', 'accepted']);
@@ -2004,7 +2023,7 @@ test('Files completes the paused claim without leaving Resume available', async 
 async function manualResults(t) {
   const h = await page(t, sample, liveStorage(), { script: loader });
   h.click(h.rd());
-  await wait(170);
+  await waitUntil(() => h.requests.length > 0);
   h.respond(h.requests[0], JSON.stringify([1,2].map(n => ({download:'https://direct.example/' + n}))));
   await tick();
   return h;
@@ -2014,9 +2033,9 @@ test('manual results protect individual requests and Download remaining across t
   const h = await manualResults(t);
   const doc = h.popups[0].document;
   h.click(doc.querySelector('a'));
-  await wait(170);
+  await waitUntil(() => doc.querySelector('iframe'));
   h.click(doc.querySelector('button'));
-  await wait(170);
+  await waitUntil(() => doc.querySelectorAll('iframe').length === 2);
   assert.deepEqual([...doc.querySelectorAll('iframe')].map(f => f.src), ['https://direct.example/1','https://direct.example/2']);
   assert.deepEqual(h.shared.data.get(ledgerKey).map(e => e.state), ['accepted']);
   const other = await page(t, sample, h.shared);
@@ -2050,7 +2069,7 @@ test('ordinary files have a Resume action after a stopped selection', async t =>
   const next = holdDelay(h, 650);
   h.key('KeyS');
   h.click(h.get('footer .primary'));
-  await wait(170);
+  await waitUntil(() => h.requests.length > 0);
   for (const n of [1,2]) {
     h.respond(h.requests[n-1], JSON.stringify({download:'https://direct.example/' + n}));
     await tick();
@@ -2058,7 +2077,7 @@ test('ordinary files have a Resume action after a stopped selection', async t =>
   h.popups[0].closed = true;
   await next();
   h.click(h.action('Resume 1'));
-  await wait(170);
+  await waitUntil(() => h.popups[1]?.document.querySelector('iframe'));
   assert.equal(h.popups[1].document.querySelector('iframe').src, 'https://direct.example/2');
   assert.equal(h.requests.length, 2);
 });
@@ -2104,7 +2123,7 @@ for (const change of ['closed popup','changed source','lost claim']) {
     const shared = refreshingStorage();
     const h = await page(t, sample, shared, { script: loader });
     h.click(h.rd());
-    await wait(175);
+    await waitUntil(() => h.requests.length > 0);
     assert.match(h.requests[0].url, /oauth\/v2\/token/);
     if (change === 'closed popup') h.popups[0].closed = true;
     if (change === 'changed source') h.d.querySelector('a').href += '?changed';
@@ -2123,10 +2142,11 @@ test('a rejected refresh cannot silently move the next archive part to another l
   const h = await page(t, archive('files.example',[1,2],''), shared);
   h.key('KeyJ');
   h.click(h.action('Download 2'));
-  await wait(170);
+  await waitUntil(() => h.requests.length > 0);
   h.respond(h.requests[0], JSON.stringify({ download:'https://direct.example/1' }));
   await tick();
   for (const i of [1,2]) {
+    await waitUntil(() => h.requests.length > i);
     h.requests[i].onload({ status:401, responseText:'{"error_code":8}' });
     await tick();
   }
@@ -2178,7 +2198,7 @@ test('a legacy profile keeps local downloads and exclusions without trusting its
   const legacy = { jdownloaderEndpoint: 'https://old.invalid/flash/add', authorizedHost: 'old.invalid', excludedDomains: ['blocked.invalid'] };
   shared.data.set(profileKey, legacy);
   const h = await page(t, sample, shared, { script: loader });
-  assert.equal(h.rdt().hidden, true);
+  assert.equal(h.d.querySelectorAll(controls + ' button').length, 1);
   assert.equal(h.menus.has('Send all supported page links to RDT'), false);
   h.key('KeyJ');
   h.click(h.action('Settings'));
@@ -2194,7 +2214,7 @@ test('a legacy profile keeps local downloads and exclusions without trusting its
   assert.deepEqual(shared.data.get(profileKey), { ...approved, excludedDomains: legacy.excludedDomains });
   assert.equal(h.requests.length, 0);
   h.click(h.rd());
-  await wait(170);
+  await waitUntil(() => h.requests.length > 0);
   assert.match(h.requests[0].url, /unrestrict\/link/);
   const next = await page(t, sample, shared, { script: loader });
   assert.equal(next.rdt().hidden, false);
@@ -2206,7 +2226,7 @@ test('a changed second release cannot be submitted after the first was accepted'
   const h = await page(t, archive('files.example', [2,1], '') + sample);
   await h.useRDT();
   h.click(h.get('footer .primary'));
-  await wait(170);
+  await waitUntil(() => h.requests.length > 0);
   assert.equal(JSON.parse(h.requests[0].data).links.split('\r\n').length, 2);
   h.d.querySelector('a[href*="opaque"]').href = 'https://files.example/changed';
   h.respond(h.requests[0]);
@@ -2221,10 +2241,10 @@ test('two selected hosts create independent jobs and a rejection stops remaining
   const h = await page(t, sample + sample.replace('files.', 'two.') + sample.replace('files.', 'third.'), shared);
   await h.useRDT();
   h.click(h.get('footer .primary'));
-  await wait(170);
+  await waitUntil(() => h.requests.length > 0);
   assert.equal(JSON.parse(h.requests[0].data).links, 'https://files.example/item?t=opaque#part');
   h.respond(h.requests[0]);
-  await wait(170);
+  await waitUntil(() => h.requests.length > 1);
   assert.equal(JSON.parse(h.requests[1].data).links, 'https://two.example/item?t=opaque#part');
   h.requests[1].onload({ status: 403, responseText: 'private-error' });
   await wait(160);
@@ -2308,7 +2328,7 @@ function safariRelay(t, { reply, markup = sample } = {}) {
     const h = await open();
     await h.useRDT();
     h.click(h.get('footer .primary'));
-    await waitForRelay(() => windows.length > 0);
+    await waitUntil(() => windows.length > 0);
     return h;
   }, async visit() {
     const worker = await open(windows.at(-1).url);
@@ -2335,7 +2355,7 @@ test('Safari uses a private one-shot tab for protected version and delivery with
   assert.equal(r.windows[0].closed, true);
   assert.match(h.root.textContent, /Connected · 2\.0\.147\.0/);
   h.click(h.rdt());
-  await wait(175);
+  await waitUntil(() => r.windows.length === 2);
   assert.equal(r.windows.length, 2);
   assert.notEqual(r.windows[1].url, r.windows[0].url);
   await r.visit();
@@ -2363,7 +2383,7 @@ test('Safari cancels a changed link, exclusion or server while the background ta
     const r = safariRelay(t);
     const h = await r.open();
     h.click(h.rdt());
-    await wait(175);
+    await waitUntil(() => r.windows.length > 0);
     if (action === 'link') h.d.querySelector('a').href = 'https://files.example/changed';
     if (action === 'server') r.shared.data.set(profileKey, {...approved, rdtBase:'https://rdt.invalid/new/'});
     if (action === 'excluded') r.shared.data.set(profileKey, blocked);
@@ -2380,7 +2400,7 @@ test('Safari ignores unrelated tabs and untrusted messages and handles a closed 
   const r = safariRelay(t);
   const h = await r.open();
   h.click(h.rdt());
-  await wait(175);
+  await waitUntil(() => r.windows.length > 0);
   const tab = r.windows[0];
   for (const address of [approved.rdtBase, approved.rdtBase + 'add' + new URL(tab.url).hash,
     approved.rdtBase + '?other' + new URL(tab.url).hash]) {
@@ -2403,18 +2423,12 @@ test('Safari keeps ambiguous writes protected and redacts RDT errors', async t =
   const r = safariRelay(t, {reply: {status: 500, text:async () => 'private server message'}});
   const h = await r.open();
   h.click(h.rdt());
-  await wait(175);
+  await waitUntil(() => r.windows.length > 0);
   await r.visit();
   assert.equal(h.rdt().textContent, 'Check RDT');
   assert.equal(r.calls.length, 1);
   assert.doesNotMatch(h.root.textContent + JSON.stringify([...r.saved.values()]), /private server message/);
 });
-
-async function waitForRelay(ready) {
-  const deadline = Date.now() + 2000;
-  while (!ready() && Date.now() < deadline) await wait(10);
-  assert.ok(ready(), 'Safari relay did not reach the expected state');
-}
 
 const safariBatchLinks = archive('files.example', [2, 1], '?sig=a%2Bb#part') + sample + sample.replace('opaque', 'last');
 const safariAccepted = { status: 200, text: async () => jobResponse };
@@ -2423,7 +2437,7 @@ test('Safari reuses one background tab for a complete batch with separate, order
   const r = safariRelay(t, { markup:safariBatchLinks });
   const h = await r.batch();
   await r.visit();
-  await waitForRelay(() => r.windows[0].closed);
+  await waitUntil(() => r.windows[0].closed);
   assert.equal(r.windows.length, 1);
   assert.deepEqual(r.calls.map(c => JSON.parse(c.init.body).links), [
     [1,2].map(n => 'https://files.example/file/id/Studio.Session.part' + n + '.rar?sig=a%2Bb#part').join('\r\n'),
@@ -2439,7 +2453,7 @@ test('Safari waits for each matching reply, ignores stale records and stops on r
   const r = safariRelay(t, { markup:safariBatchLinks, reply: n => n === 2 ? second.promise : safariAccepted });
   const h = await r.batch();
   const worker = await r.visit();
-  await waitForRelay(() => r.calls.length === 2);
+  await waitUntil(() => r.calls.length === 2);
   const lastReply = r.saved.get(worker.w);
   const pending = r.saved.get(h.w);
   assert.equal(lastReply.id, pending.id);
@@ -2452,7 +2466,7 @@ test('Safari waits for each matching reply, ignores stale records and stops on r
   assert.ok(!r.windows[0].closed);
   assert.deepEqual(r.shared.data.get(ledgerKey).map(e => e.state), ['accepted','accepted','sending']);
   second.resolve({ status:403, text:async () => 'private error' });
-  await waitForRelay(() => r.windows[0].closed);
+  await waitUntil(() => r.windows[0].closed);
   assert.deepEqual(r.saved.get(h.w), {});
   assert.deepEqual(r.shared.data.get(ledgerKey).map(e => e.state), ['accepted','accepted']);
   assert.deepEqual([...h.d.querySelectorAll(controls + ' button:last-child')].map(b => b.textContent),
@@ -2466,14 +2480,14 @@ test('Safari releases its batch tab when a later link, endpoint, exclusion or du
     const r = safariRelay(t, { markup:safariBatchLinks, reply: () => first.promise });
     const h = await r.batch();
     await r.visit();
-    await waitForRelay(() => r.calls.length === 1);
+    await waitUntil(() => r.calls.length === 1);
     const link = h.d.querySelector('a[href*="opaque"]');
     if (change === 'link') link.href = 'https://files.example/substituted';
     if (change === 'server') r.shared.data.set(profileKey, {...approved, rdtBase:'https://rdt.invalid/new/'});
     if (change === 'exclude') r.shared.data.set(profileKey, {...approved, excludedDomains:['rdt.invalid']});
     if (change === 'duplicate') protect(r.shared, link.href, {local:false});
     first.resolve(safariAccepted);
-    await waitForRelay(() => r.windows[0].closed);
+    await waitUntil(() => r.windows[0].closed);
     assert.equal(r.calls.length, 1, change);
     assert.equal(r.windows.length, 1, change);
     assert.deepEqual(r.saved.get(h.w), {});
@@ -2489,10 +2503,10 @@ test('Safari stops when either tab closes or the background listener expires bet
     const r = safariRelay(t, { markup:safariBatchLinks, reply: () => first.promise });
     const h = await r.batch();
     await r.visit();
-    await waitForRelay(() => r.calls.length === 1);
+    await waitUntil(() => r.calls.length === 1);
     const resume = holdDelay(h, 100);
     first.resolve(safariAccepted);
-    await waitForRelay(() => r.shared.data.get(ledgerKey).length === 3);
+    await waitUntil(() => r.shared.data.get(ledgerKey).length === 3);
     if (owner === 'source') h.w.dispatchEvent(new h.w.Event('pagehide'));
     else if (owner === 'worker') r.windows[0].close();
     else {
@@ -2500,7 +2514,7 @@ test('Safari stops when either tab closes or the background listener expires bet
       h.w.Date.now = () => now + 25000;
     }
     await resume();
-    await waitForRelay(() => r.windows[0].closed);
+    await waitUntil(() => r.windows[0].closed);
     assert.equal(r.windows.length, 1);
     assert.equal(r.calls.length, 1);
     assert.deepEqual(r.saved.get(h.w), {});
@@ -2513,10 +2527,10 @@ test('Safari stops before publishing another job if the background tab reloads b
   const r = safariRelay(t, { markup:safariBatchLinks, reply: () => first.promise });
   const h = await r.batch();
   const worker = await r.visit();
-  await waitForRelay(() => r.calls.length === 1);
+  await waitUntil(() => r.calls.length === 1);
   const resume = holdDelay(h, 100);
   first.resolve(safariAccepted);
-  await waitForRelay(() => r.shared.data.get(ledgerKey).length === 3);
+  await waitUntil(() => r.shared.data.get(ledgerKey).length === 3);
   // A reload keeps the same tab handle and fragment, but replaces its listener and tab data.
   worker.w.close();
   r.saved.delete(worker.w);
@@ -2543,7 +2557,7 @@ test('Safari keeps uncertainty if the background tab reloads after the second ha
   const h = await r.batch();
   const expire = holdDelay(h, 24000);
   const worker = await r.visit();
-  await waitForRelay(() => r.calls.length === 2);
+  await waitUntil(() => r.calls.length === 2);
   worker.w.close();
   r.saved.delete(worker.w);
   await r.visit();
@@ -2561,7 +2575,7 @@ test('Safari protects an interrupted second job and ignores its late response', 
   const r = safariRelay(t, { markup:safariBatchLinks, reply: n => n === 2 ? second.promise : safariAccepted });
   const h = await r.batch();
   await r.visit();
-  await waitForRelay(() => r.calls.length === 2);
+  await waitUntil(() => r.calls.length === 2);
   r.windows[0].close();
   second.resolve(safariAccepted);
   await tick();
@@ -2583,10 +2597,10 @@ test('Safari starts a fresh deadline for every job and does not share the tab wi
   h.w.Date.now = () => now + elapsed;
   const worker = await r.open(r.windows[0].url);
   worker.w.Date.now = () => now + elapsed;
-  await waitForRelay(() => r.calls.length === 1 && !r.saved.get(h.w)?.links);
+  await waitUntil(() => r.calls.length === 1 && !r.saved.get(h.w)?.links);
   h.click(h.action('Settings'));
   h.click(h.action('Test connection'));
-  await waitForRelay(() => r.windows[0].closed);
+  await waitUntil(() => r.windows[0].closed);
   assert.equal(elapsed, 30000);
   assert.equal(r.windows.length, 1);
   assert.deepEqual(r.calls.map(c => c.init.method), ['POST','POST','POST']);
@@ -2596,4 +2610,339 @@ test('Safari starts a fresh deadline for every job and does not share the tab wi
   assert.notEqual(r.windows[0].url, r.windows[1].url);
   r.windows[1].close();
   await tick();
+});
+
+test('Review: partial Files progress prevents silent re-selection in a second tab', async t => {
+  const a = await manualResults(t);
+  const doc = a.popups[0].document;
+  a.click(doc.querySelector('a'));
+  await waitUntil(() => doc.querySelectorAll('iframe').length === 1);
+  assert.equal(doc.querySelector('iframe').src, 'https://direct.example/1');
+  const b = await page(t, sample, a.shared, { script: loader });
+  await wait(35);
+  b.key('KeyS');
+  assert.equal(b.get('footer .primary').disabled, true,
+    'A second tab must not select an entire source that already sent one file');
+});
+
+test('Review: Stop keeps the direct fallback usable for a requested part only', async t => {
+  const h = await page(t, archive('files.example', [1, 2], ''), localStorageFixture());
+  const advance = holdDelay(h, 650);
+  await unlockPair(h);
+  const doc = h.popups[0].document;
+  h.click(doc.querySelector('button'));
+  await advance();
+  assert.ok(h.action('Resume 1'));
+  assert.equal(doc.querySelectorAll('iframe').length, 1);
+  const [sent, unsent] = doc.querySelectorAll('a');
+  assert.equal(sent.href, doc.querySelector('iframe').src);
+  assert.ok(sent.hasAttribute('href'));
+  assert.equal(h.prevented(sent), false,
+    'Explicit fallback click on the already requested part should be allowed');
+  assert.ok(!unsent.hasAttribute('href') || h.prevented(unsent));
+});
+
+test('Review: stopping on a rate limit does not log untouched parts as failed', async t => {
+  const h = await page(t, archive('files.example', [1, 2, 3], ''), localStorageFixture());
+  h.key('KeyJ');
+  h.click(h.action('Download 3'));
+  await waitUntil(() => h.requests.length > 0);
+  h.requests[0].onload({ status: 429, responseText: '{}' });
+  await tick();
+  assert.equal(h.requests.length, 1);
+  h.click(h.action('History'));
+  assert.equal(h.root.querySelectorAll('section .row').length, 1, 'Only part 1 was attempted');
+});
+
+for (const local of [true, false]) {
+  test('Review: ' + (local ? 'local' : 'RDT') + ' shortcut rechecks label-derived archive parts', async t => {
+    const links = [1, 2].map(n => '<a href="https://files.example/' + n + '">Set.part' + n + '.rar</a>').join('');
+    const h = await page(t, links, liveStorage(), { script: loader });
+    if (local) h.key('KeyJ');
+    else await h.useRDT();
+    const name = local ? 'Download 2' : 'Send 2';
+    assert.ok(h.action(name));
+    h.d.querySelectorAll('main a')[1].textContent = 'Set.part1.rar';
+    await wait(190);
+    const action = h.action(name);
+    if (action && !action.disabled) h.click(action);
+    await wait(170);
+    assert.equal(h.requests.length, 0, 'The shortcut must not submit repeated parts');
+    assert.match(h.get('section').textContent, /Repeated part numbers/);
+  });
+}
+
+test('RDT progress updates without rebuilding the selection for every claim and reply', async t => {
+  const h = await page(t, sample + sample.replace('opaque', 'second'));
+  await h.useRDT();
+  const advance = holdDelay(h, 100);
+  h.click(h.get('footer .primary'));
+  const row = h.get('section .row');
+  for (let n = 1; n <= 2; n++) {
+    await waitUntil(() => h.shared.data.get(ledgerKey)?.length === n);
+    await advance();
+    assert.equal(h.requests.length, n);
+    assert.equal(h.get('section .row'), row);
+    if (n === 2) assert.match(h.get('footer').textContent, /1 of 2 links accepted/);
+    h.respond(h.requests[n - 1]);
+  }
+  await tick();
+  assert.equal(h.get('footer .primary').disabled, true);
+  assert.equal(h.root.querySelectorAll('section .row .state').length, 2);
+  assert.ok([...h.root.querySelectorAll('section .row .state')].every(el => el.textContent.includes('accepted')));
+});
+
+test('restoring a page during a direct RDT send preserves the reply but cancels the remaining jobs', async t => {
+  const h = await page(t, sample + sample.replace('opaque', 'second'));
+  await h.useRDT();
+  h.click(h.get('footer .primary'));
+  await waitUntil(() => h.requests.length === 1);
+  h.w.dispatchEvent(new h.w.PageTransitionEvent('pagehide', { persisted: true }));
+  h.w.dispatchEvent(new h.w.PageTransitionEvent('pageshow', { persisted: true }));
+  h.respond(h.requests[0]);
+  await tick();
+  assert.equal(h.requests.length, 1);
+  assert.deepEqual(h.shared.data.get(ledgerKey).map(e => e.state), ['accepted']);
+  assert.equal(h.get('footer .primary').textContent, 'Send 1 to RDT');
+});
+
+for (const state of ['accepted', 'unknown']) {
+  test('Review: rejected RDT resend preserves earlier ' + state + ' protection', async t => {
+    const shared = liveStorage();
+    const a = await page(t, sample, shared, { script: loader });
+    const b = await page(t, sample, shared, { script: loader });
+    a.click(a.rdt());
+    await waitUntil(() => a.requests.length === 1);
+    if (state === 'accepted') a.respond(a.requests[0]);
+    else a.requests[0].ontimeout();
+    await tick();
+    const original = structuredClone(shared.data.get(ledgerKey));
+    assert.equal(original[0].state, state);
+    a.click(a.rdt());
+    await waitUntil(() => a.requests.length === 2);
+    a.requests[1].onload({ status: 403, responseText: '' });
+    await tick();
+    await b.useRDT();
+    assert.equal(b.get('footer .primary').disabled, true, 'Peer can silently resend this link');
+    assert.deepEqual(shared.data.get(ledgerKey), original);
+  });
+}
+
+test('Review: a missed host update is reconciled when the page returns', async t => {
+  const shared = liveStorage();
+  const h = await page(t, sample, shared, { script: loader });
+  assert.ok(h.rd());
+  const stamp = { clock: Date.now(), id: 'refresh' };
+  shared.data.set('rdSupportedHostsStateV1', {
+    requested: stamp, accepted: stamp, hosts: ['other.example'], updatedAt: Date.now()
+  });
+  h.w.dispatchEvent(new h.w.Event('pageshow'));
+  h.w.dispatchEvent(new h.w.Event('focus'));
+  h.d.dispatchEvent(new h.w.Event('visibilitychange'));
+  if (h.rd() && !h.rd().disabled && !h.rd().parentNode.hidden) h.click(h.rd());
+  await wait(175);
+  assert.equal(h.requests.length, 0, 'Removed host is still usable');
+  assert.equal(h.rd(), null);
+});
+
+test('Review: discovering a different host list in Settings creates one refresh control', async t => {
+  const h = await loaderPage(t);
+  const stamp = { clock: Date.now(), id: 'refresh' };
+  h.shared.data.set('rdSupportedHostsStateV1', {
+    requested: stamp, accepted: stamp, hosts: ['other.example'], updatedAt: Date.now()
+  });
+  h.menus.get('Downloader settings and diagnostics')();
+  const names = [...h.root.querySelectorAll('section button')].map(b => b.textContent);
+  for (const label of ['Refresh', 'Check loader now']) {
+    assert.equal(names.filter(name => name === label).length, 1, label);
+  }
+});
+
+test('Review: changing the RDT base deactivates controls on the new admin page', async t => {
+  const shared = liveStorage();
+  const h = await page(t, sample, shared, { script: loader, url: 'https://new.invalid/ui/page' });
+  assert.ok(h.rd());
+  shared.data.set(profileKey, { ...approved, rdtBase: 'https://new.invalid/ui/', authorizedHost: 'new.invalid' });
+  h.w.dispatchEvent(new h.w.Event('focus'));
+  assert.ok(!h.rd() || h.rd().parentNode.hidden, 'The new RDT admin tab still has active controls');
+});
+
+test('Review: an undated peer cannot suppress a locally confirmed downgrade', async t => {
+  const shared = liveStorage();
+  shared.data.set(publishedKey, { version: '1.4.4', lastAttempt: Date.now() });
+  const start = (v, stamp) => page(t, sample, shared, { script: loader, info: loaderInfo(v, stamp) });
+  const h = await start('1.4.4', 100);
+  h.menus.get('Downloader settings and diagnostics')();
+  h.w.GM_info.script = loaderInfo('1.4.2', 200).script;
+  await start('1.4.2', 200);
+  const expected = /Loader 1\.4\.2 installed · Reload this tab/;
+  assert.match(h.get('section').textContent, expected);
+  await start('1.4.3', undefined);
+  assert.match(h.get('section').textContent, expected);
+});
+
+test('Review: local-only mode hides the RDT quick action', async t => {
+  const shared = liveStorage();
+  shared.data.set(profileKey, { ...approved, rdtBase: '', authorizedHost: '' });
+  const h = await page(t, sample, shared, { script: loader });
+  h.key('KeyJ');
+  const remote = h.action('Send to RDT');
+  assert.equal(remote, undefined);
+  assert.equal(h.rdt(), null);
+});
+
+test('Review: a spacer after a link does not make it disappear from selection', async t => {
+  const h = await page(t);
+  h.d.querySelector('main a').after(' ');
+  await waitUntil(() => h.d.querySelector('main a').nextSibling === h.rd().parentNode);
+  h.key('KeyS');
+  assert.equal(h.get('footer .primary').textContent, 'Download 1 locally');
+});
+
+test('Review: two tabs refreshing one expired session retain a successful rotation', async t => {
+  const shared = refreshingStorage();
+  const a = await page(t, sample, shared, { script: loader });
+  const b = await page(t, sample.replace('opaque', 'second'), shared, { script: loader });
+  a.click(a.rd());
+  b.click(b.rd());
+  const refreshes = () => [...a.requests, ...b.requests].filter(r => r.url.endsWith('/token'));
+  await waitUntil(() => refreshes().length > 0);
+  assert.equal(refreshes().length, 1);
+  a.respond(refreshes()[0], JSON.stringify({ access_token: 'fresh', refresh_token: 'rotated', expires_in: 3600 }));
+  const unlocks = () => [...a.requests, ...b.requests].filter(r => r.url.endsWith('/unrestrict/link'));
+  await waitUntil(() => unlocks().length === 2);
+  assert.equal(refreshes().length, 1);
+  assert.equal(shared.data.has('rdOauthRefreshLease'), false);
+  for (const request of unlocks()) {
+    assert.equal(request.headers.Authorization, 'Bearer fresh');
+    request.onerror();
+  }
+  await tick();
+  assert.equal(shared.data.get('rdOauthRefreshToken'), 'rotated', 'A valid rotation was discarded');
+  assert.ok(![...a.requests, ...b.requests].some(r => r.url.includes('/device/code')));
+});
+
+test('Review: a page restored during the first Safari reservation cannot start a new handoff', async t => {
+  const r = safariRelay(t, { markup: safariBatchLinks });
+  const h = await r.open();
+  await h.useRDT();
+  const advance = holdDelay(h, 100);
+  h.click(h.get('footer .primary'));
+  await waitUntil(() => r.shared.data.get(ledgerKey)?.length === 2);
+  assert.equal(r.windows.length, 0);
+  for (const type of ['pagehide', 'pageshow']) {
+    h.w.dispatchEvent(new h.w.PageTransitionEvent(type, { persisted: true }));
+  }
+  await advance();
+  if (r.windows.length) await r.visit();
+  assert.equal(r.calls.length, 0, 'A restored request sent a job before a new user action');
+  assert.equal(r.windows.length, 0);
+});
+
+test('partial local protection follows only the remaining files through Resume and expires on Reset', async t => {
+  const h = await manualResults(t);
+  const doc = h.popups[0].document;
+  const [first, second] = doc.querySelectorAll('a');
+  h.click(first);
+  await waitUntil(() => doc.querySelector('iframe'));
+  assert.equal(h.shared.data.get(ledgerKey)[0].state, 'unknown');
+  assert.equal(h.prevented(first), false);
+  h.key('KeyJ');
+  h.click(h.action('Resume 1'));
+  await waitUntil(() => h.popups[1]?.document.querySelector('iframe'));
+  assert.deepEqual([...h.popups[1].document.querySelectorAll('iframe')].map(f => f.src), [second.href]);
+  assert.equal(h.requests.length, 1, 'Resume reuses the remaining file');
+  assert.equal(h.shared.data.get(ledgerKey)[0].state, 'accepted');
+  assert.equal(h.action('Resume 1'), undefined);
+  h.click(h.action('History'));
+  h.click(h.action('Reset'));
+  assert.equal(h.prevented(first), true);
+  assert.equal(h.prevented(second), true);
+  assert.equal(h.shared.data.get(ledgerKey).length, 0);
+});
+
+test('Stop protects a partially sent source and its fallback still requires its own live source', async t => {
+  const h = await page(t, sample, localStorageFixture());
+  const advance = holdDelay(h, 650);
+  h.key('KeyS');
+  h.click(h.get('footer .primary'));
+  await waitUntil(() => h.requests.length);
+  h.respond(h.requests[0], JSON.stringify([1, 2].map(n => ({ download: 'https://direct.example/' + n }))));
+  await tick();
+  const doc = h.popups[0].document;
+  h.click(doc.querySelector('button'));
+  await advance();
+  assert.equal(h.shared.data.get(ledgerKey)[0].state, 'unknown');
+  assert.equal(h.prevented(doc.querySelector('a')), false);
+  assert.ok(h.action('Resume 1'));
+  h.d.querySelector('a').href += '#changed';
+  assert.equal(h.prevented(doc.querySelector('a')), true);
+});
+
+test('a closed popup during reservation leaves untouched sources out of history', async t => {
+  const h = await page(t, archive('files.example', [1, 2], ''), localStorageFixture());
+  const advance = holdDelay(h, 100);
+  h.key('KeyJ');
+  h.click(h.action('Download 2'));
+  await waitUntil(() => h.shared.data.get(ledgerKey)?.length === 2);
+  h.popups[0].closed = true;
+  await advance();
+  h.click(h.action('History'));
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.root.querySelectorAll('section .row').length, 0);
+  assert.deepEqual(h.shared.data.get(ledgerKey), []);
+});
+
+test('a thrown popup error gives local download guidance without changing history', async t => {
+  for (const h of [await page(t, sample, localStorageFixture()), await manualResults(t)]) {
+    const before = h.requests.length;
+    h.w.open = () => { throw new h.w.DOMException('Blocked'); };
+    h.click(h.rd());
+    await tick();
+    assert.match(h.get('.notice').textContent, /Allow popups/);
+    assert.equal(h.requests.length, before);
+    assert.deepEqual(h.shared.data.get(ledgerKey) || [], []);
+  }
+});
+
+test('only the exact RDT admin path is skipped if the endpoint changes during cold startup', async t => {
+  for (const path of ['/ui', '/ui/detail', '/ui-other']) {
+    const shared = liveStorage();
+    for (const key of ['source', 'lastAttempt']) shared.data.delete('rdJdLoader.sharedCore.' + key + '.v1');
+    const h = await page(t, sample, shared, { script: loader, url: 'https://new.invalid' + path });
+    await waitUntil(() => h.requests.length === 1);
+    shared.data.set(profileKey, { ...approved, rdtBase: 'https://new.invalid/ui/', authorizedHost: 'new.invalid' });
+    h.respond(h.requests[0], source);
+    h.w.dispatchEvent(new h.w.Event('focus'));
+    assert.equal(Boolean(h.rd()), path === '/ui-other');
+    assert.equal(h.requests.length, 1);
+    assert.equal(shared.data.get('rdJdLoader.sharedCore.source.v1'), source);
+  }
+});
+
+test('Settings recovers a missed core update on focus without extra requests', async t => {
+  const shared = liveStorage();
+  shared.data.set(publishedKey, { version: '1.4.5', lastAttempt: Date.now() });
+  const h = await loaderPage(t, shared);
+  h.menus.get('Downloader settings and diagnostics')();
+  shared.data.set('rdJdLoader.sharedCore.status.v1', { available: '9.9.9', lastSuccess: Date.now() });
+  h.w.dispatchEvent(new h.w.Event('focus'));
+  assert.match(h.get('section').textContent, /Available core 9\.9\.9 · Reload/);
+  assert.equal(h.requests.length, 0);
+});
+
+test('archive labels are still checked after reservation and before dispatch', async t => {
+  for (const local of [true, false]) {
+    const links = [1,2].map(n => '<a href="https://files.example/' + n + '">Set.part' + n + '.rar</a>').join('');
+    const h = await page(t, links, liveStorage(), { script: loader });
+    if (local) h.key('KeyJ');
+    else await h.useRDT();
+    const advance = holdDelay(h, 100);
+    h.click(h.action(local ? 'Download 2' : 'Send 2'));
+    await waitUntil(() => h.shared.data.get(ledgerKey)?.length === 2);
+    h.d.querySelector('main a').textContent = 'Set.part2.rar';
+    await advance();
+    assert.equal(h.requests.length, 0);
+    assert.deepEqual(h.shared.data.get(ledgerKey), []);
+  }
 });

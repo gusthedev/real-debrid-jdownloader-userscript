@@ -857,3 +857,16 @@ test('RDT transport permits exactly one read and one write route and rejects inj
   assert.equal(h.requests.length, 2);
   assert.ok(h.requests.every(r => r.redirect === 'error'));
 });
+
+test('Review: slow manual retry confirmation never silently loses the request', () => {
+  const h = runLoader();
+  const failed = core() + '\nthrow Error("partial");';
+  respond(h.requests[0], failed);
+  const alerts = h.alerts.length;
+  h.context.window.confirm = () => { h.advance(21000); return true; };
+  h.checkManually();
+  respond(h.requests.at(-1), failed);
+  assert.equal(h.storage.has(STORAGE.source), false);
+  assert.equal(h.alerts.length, alerts + 1);
+  assert.match(h.alerts.at(-1), /expired.*check for updates again/i);
+});
