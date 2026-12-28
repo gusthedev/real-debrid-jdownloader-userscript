@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader Loader
 // @namespace    local.real-debrid.jdownloader.loader
-// @version      1.4.4
+// @version      1.4.5
 // @updateURL    https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.example.user.js
 // @downloadURL  https://raw.githubusercontent.com/gusthedev/real-debrid-jdownloader-userscript/main/real-debrid-jdownloader-loader.example.user.js
 // @description  Loads the shared Real-Debrid/RDT-Client script with private local configuration.
@@ -104,9 +104,15 @@
   const excluded = (config, host = hostname) => config.excludedDomains.some(d => host === d || host.endsWith('.' + d));
   if (initial && excluded(initial)) return;
 
+  function onAdminPage(base) {
+    if (!base || !base.startsWith(location.origin + '/')) return false;
+    const path = new URL(base).pathname;
+    return location.pathname === path.slice(0, -1) || location.pathname.startsWith(path);
+  }
+
   function allowedProfile() {
     const current = readProfile();
-    return current && !excluded(current) ? current : null;
+    return current && !excluded(current) && !onAdminPage(current.rdtBase) ? current : null;
   }
 
   // Safari can be signed in at RDT while extension requests are signed out.
@@ -118,17 +124,19 @@
   const writeRoute = 'Api/Torrents/UploadDdlLinks';
   const jobTimeout = 24000;
   const uuid = () => window.crypto.randomUUID();
-  const currentServer = base => allowedProfile()?.rdtBase === base;
+  // Only a dedicated worker may run on the admin page. It still honors exclusions.
+  function currentServer(base) {
+    const current = readProfile();
+    return current?.rdtBase === base && !excluded(current);
+  }
   let activeRelay;
 
   // Keep ordinary controls and link scanning off the configured RDT admin UI.
   // Exclusions always take precedence, including on the temporary tab.
-  const admin = initial?.rdtBase && new URL(initial.rdtBase);
-  if (admin && location.origin === admin.origin &&
-      (location.pathname === admin.pathname.slice(0, -1) || location.pathname.startsWith(admin.pathname))) {
+  if (onAdminPage(initial?.rdtBase)) {
     const id = location.hash.match(/^#rdt-([a-f0-9-]{36})$/)?.[1];
-    if (viaTab && id && location.href === admin.href + '#rdt-' + id &&
-        canUseTabs()) serveRDT(admin.href, id);
+    if (viaTab && id && location.href === initial.rdtBase + '#rdt-' + id &&
+        canUseTabs()) serveRDT(initial.rdtBase, id);
     return;
   }
 
@@ -324,9 +332,16 @@
   let accessChanged;
   let refreshSettings;
 
+  function getAccess() {
+    const current = allowedProfile();
+    return { allowed: Boolean(current), rdt: Boolean(profile?.rdtBase && current?.rdtBase === profile.rdtBase) };
+  }
+
   function reconcileProfile() {
-    if (profile) accessChanged?.(Boolean(allowedProfile()));
-    else if (allowedProfile()) executeSharedCore(readCachedCore());
+    if (profile) {
+      const { allowed, rdt } = getAccess();
+      accessChanged?.(allowed, rdt);
+    } else if (allowedProfile()) executeSharedCore(readCachedCore());
   }
 
   function coreMenu(label, callback, ...options) {
@@ -421,10 +436,11 @@
     viaTab,
     createRDTBatch: viaTab ? createRDTBatch : undefined,
     fetchLoaderVersion,
+    getAccess,
     isAllowed: () => Boolean(allowedProfile()),
     configure,
     canSendToJD: () => false, // Block the retired transport even in a pre-8 offline core.
-    canSendToRDT: () => Boolean(profile?.rdtBase && allowedProfile()?.rdtBase === profile.rdtBase),
+    canSendToRDT: () => getAccess().rdt,
     onAccessChange(callback) { accessChanged = callback; },
     onStatusChange(callback) { refreshSettings = callback; }
   });
@@ -601,10 +617,12 @@
           const { source, version } = next;
           const blocked = getStatus().blockedBuild;
           if (blocked && blocked === buildId(source)) {
-            if (!manual || !window.confirm('This exact build failed to start. Retry it on the next page load?')) {
-              return fail('The shared core still matches the failed build.');
+            const retry = manual && window.confirm('This exact build failed to start. Retry it on the next page load?');
+            if (manual && activeOwner() !== owner) {
+              return notifyManual('This check expired or another tab took over. Check for updates again.');
             }
-            if (activeOwner() !== owner || cachedSource() !== previousSource || !allowedProfile()) {
+            if (!retry) return fail('The shared core still matches the failed build.');
+            if (cachedSource() !== previousSource || !allowedProfile()) {
               return fail('Settings or the cache changed while confirming.');
             }
           }
@@ -655,7 +673,7 @@
       else reconcileProfile(); // Another tab populated an empty cache.
     });
   }
-  if (viaTab && admin) window.addEventListener('pagehide', () => {
+  if (viaTab && initial.rdtBase) window.addEventListener('pagehide', () => {
     if (activeRelay) closeRelay(activeRelay);
   });
   window.addEventListener?.('focus', reconcileProfile);

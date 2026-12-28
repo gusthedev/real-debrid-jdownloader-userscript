@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      8.0.4
+// @version      8.0.5
 // @description  Adds Real-Debrid OAuth and verified RDT controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '8.0.4';
+  const CORE_VERSION = '8.0.5';
   const loader = globalThis.RD_JD_LOADER;
   // Tampermonkey runs the loader, which evaluates this core in the same scope.
   const scriptInfo = () => typeof GM_info !== 'undefined' && GM_info?.script;
@@ -66,7 +66,8 @@
     accessToken: 'rdOauthAccessToken',
     refreshToken: 'rdOauthRefreshToken',
     accessTokenExpiresAt: 'rdOauthAccessTokenExpiresAt',
-    oauthGeneration: 'rdOauthSessionGeneration'
+    oauthGeneration: 'rdOauthSessionGeneration',
+    oauthRefresh: 'rdOauthRefreshLease'
   });
 
   const OAUTH_STORAGE_KEYS = [
@@ -128,14 +129,17 @@
   // Check storage at actions and dispatch boundaries even if no event arrived.
   // The generation stops a paused operation from resuming after re-enabling.
   function pageAllowed(generation = accessGeneration) {
-    if (loader?.isAllowed) setPageAccess(loader.isAllowed());
+    if (loader?.getAccess) {
+      const { allowed, rdt } = loader.getAccess();
+      setPageAccess(allowed, rdt);
+    } else if (loader?.isAllowed) setPageAccess(loader.isAllowed());
     return !suspended && generation === accessGeneration;
   }
 
-  function setPageAccess(allowed) {
+  function setPageAccess(allowed, rdt) {
     // The tab stays bound to its startup server, including late replies.
     // Hide its remote results while a different destination is configured.
-    const stale = Boolean(allowed && rdtBase && !canUseRDT());
+    const stale = Boolean(allowed && rdtBase && !(rdt ?? canUseRDT()));
     if (allowed && stale !== rdtStale) {
       rdtStale = stale;
       if (panel) {
@@ -528,28 +532,73 @@
     return error instanceof RequestError && [400, 401, 403].includes(error.status) && error.apiCode === 8;
   }
 
-  function refreshOAuthAccessToken() {
+  // Refresh tokens can rotate. Let a competing tab finish before using the
+  // same token. Only the non-secret session generation and lease are shared.
+  async function renewOAuthSession(generation, session, check) {
+    const key = STORAGE.oauthRefresh;
+    const lifetime = REQUEST_TIMEOUT + 5000;
+    const owner = operationId();
+    const until = Date.now() + lifetime;
+    const activeOwner = () => {
+      const lease = GM_getValue(key, null);
+      const remaining = lease?.until - Date.now();
+      return lease?.generation === generation && remaining > 0 && remaining <= lifetime ? lease.owner : null;
+    };
+    try {
+      if (!activeOwner()) {
+        GM_setValue(key, { generation, owner, until });
+        await delay(100); // Allow simultaneous claims to propagate.
+      }
+      let active = activeOwner();
+      // Only a contending refresh waits. A closed tab cannot block later attempts.
+      while (active && active !== owner && Date.now() < until) {
+        assertCurrentOAuthOperation(generation);
+        await delay(250);
+        active = activeOwner();
+      }
+      assertCurrentOAuthOperation(generation);
+      check();
+      if (active !== owner) {
+        const next = readOAuthSession();
+        if (next.clientId === session.clientId && next.clientSecret === session.clientSecret &&
+            next.accessToken && next.expiresAt > Date.now() &&
+            (next.accessToken !== session.accessToken || next.expiresAt !== session.expiresAt)) return next.accessToken;
+        throw new RequestError('Another tab could not finish refreshing Real-Debrid. Try again.');
+      }
+      assertCurrentOAuthOperation(generation, session);
+      try {
+        const tokens = await postOAuthToken({
+          client_id: session.clientId,
+          client_secret: session.clientSecret,
+          code: session.refreshToken,
+          grant_type: RD_DEVICE_GRANT
+        });
+        assertCurrentOAuthOperation(generation, session);
+        return saveOAuthSession(session, tokens);
+      } catch (error) {
+        assertCurrentOAuthOperation(generation, session);
+        if (isInvalidOAuthRefresh(error)) {
+          if (activeOwner() !== owner) throw new RequestError('Refresh cancelled. Another tab may have rotated the session.');
+          clearOAuthSession();
+        }
+        throw new RequestError(`The Real-Debrid OAuth session could not be refreshed: ${error.message}`, error.status, error.apiCode);
+      }
+    } finally {
+      if (GM_getValue(key, null)?.owner === owner) GM_deleteValue(key);
+    }
+  }
+
+  function refreshOAuthAccessToken(check, rejectedToken) {
     const generation = currentOAuthGeneration();
     if (oauthRefreshPromise) return oauthRefreshPromise;
     const session = readOAuthSession();
     if (!session.clientId || !session.clientSecret || !session.refreshToken) {
       return Promise.reject(new RequestError('Real-Debrid is not connected.'));
     }
-    const refresh = postOAuthToken({
-      client_id: session.clientId,
-      client_secret: session.clientSecret,
-      code: session.refreshToken,
-      grant_type: RD_DEVICE_GRANT
-    })
-      .then(tokens => {
-        assertCurrentOAuthOperation(generation, session);
-        return saveOAuthSession(session, tokens);
-      })
-      .catch(error => {
-        assertCurrentOAuthOperation(generation, session);
-        if (isInvalidOAuthRefresh(error)) clearOAuthSession();
-        throw new RequestError(`The Real-Debrid OAuth session could not be refreshed: ${error.message}`, error.status, error.apiCode);
-      })
+    // A delayed 401 can refer to the token another tab has already replaced.
+    if (rejectedToken && session.accessToken && session.accessToken !== rejectedToken &&
+        session.expiresAt > Date.now()) return Promise.resolve(session.accessToken);
+    const refresh = renewOAuthSession(generation, session, check)
       .finally(() => {
         if (oauthRefreshPromise === refresh) oauthRefreshPromise = null;
       });
@@ -557,13 +606,13 @@
     return refresh;
   }
 
-  async function getValidAccessToken(reconnect) {
+  async function getValidAccessToken(reconnect, check) {
     const generation = currentOAuthGeneration();
     const session = readOAuthSession();
     if (session.accessToken && Date.now() < session.expiresAt - TOKEN_EXPIRY_MARGIN) return { accessToken: session.accessToken, generation };
     if (session.clientId && session.clientSecret && session.refreshToken) {
       try {
-        return { accessToken: await refreshOAuthAccessToken(), generation };
+        return { accessToken: await refreshOAuthAccessToken(check), generation };
       } catch (error) {
         assertCurrentOAuthOperation(generation);
         if (!isInvalidOAuthRefresh(error)) throw error;
@@ -579,7 +628,7 @@
       if (identity !== undefined) throw new RequestError('Download cancelled. Reconnect and review the remaining files.');
       return connectOAuth(popup);
     };
-    let { accessToken, generation } = await getValidAccessToken(reconnect);
+    let { accessToken, generation } = await getValidAccessToken(reconnect, check);
     const data = new URLSearchParams({ link }).toString();
     const send = async token => {
       check();
@@ -599,7 +648,7 @@
       if (error.status !== 401 && error.apiCode !== 8) throw error;
       check();
       try {
-        accessToken = await refreshOAuthAccessToken();
+        accessToken = await refreshOAuthAccessToken(check, accessToken);
       } catch (refreshError) {
         assertCurrentOAuthOperation(generation);
         if (!isInvalidOAuthRefresh(refreshError)) throw refreshError;
@@ -801,7 +850,7 @@
   }
 
   function describeHostCache() {
-    const { hosts, updatedAt: lastUpdated } = syncSupportedHosts();
+    const { hosts, updatedAt: lastUpdated } = supportedHostsState || { hosts: [] };
     if (!hosts.length || !lastUpdated) return `empty (${hosts.length} hosts)`;
     const age = Math.max(0, Date.now() - lastUpdated);
     const state = age < HOST_CACHE_MAX_AGE ? 'fresh' : 'stale';
@@ -811,6 +860,7 @@
   async function showConnectionStatus() {
     const access = accessGeneration;
     if (!canUseRDT()) return notify(setupHint);
+    syncSupportedHosts();
     const lines = [
       'Real-Debrid OAuth: ' + describeOAuthStatus(),
       'Supported-host cache: ' + describeHostCache()
@@ -921,7 +971,8 @@
     };
     let dirty = force;
     for (const group of groups.values()) {
-      if (changed(group.key) || changed(group.localKey)) {
+      // A pending batch already displays its busy state until the final refresh.
+      if ((!group.pending && changed(group.key)) || (group.rd !== 'unlocking' && changed(group.localKey))) {
         updateGroup(group, false);
         dirty = true;
       }
@@ -998,8 +1049,16 @@
     }
   }
 
-  function matchSource(single, hidden) {
-    return single ? () => currentPair(single) : group => findPair(group, hidden.has(group.url));
+  function matchSource(single, hidden, batch) {
+    if (single) return () => currentPair(single);
+    // A host may identify parts only by anchor text. Pin those labels across waits.
+    const labels = new Map();
+    for (const group of batch) {
+      const part = archivePart(group, new URL(group.url));
+      if (part?.label) labels.set(group, part.label);
+    }
+    return group => findPair(group, hidden.has(group.url)) &&
+      (!labels.has(group) || labels.get(group) === describeLink(group));
   }
 
   function pageLinks(includeHidden = true) {
@@ -1010,11 +1069,17 @@
     return !rdtStale && !['sending', 'accepted', 'unknown'].includes(rdtState(group));
   }
 
+  // The first reservation can outlive a navigation before Safari has a relay to close.
+  let rdtPage = 0;
+  if (rdtBase) window.addEventListener?.('pagehide', () => { rdtPage++; });
+
   async function sendGroups(batch, { single = null, retry = false, hidden = new Set() } = {}) {
     const access = accessGeneration;
-    const canSend = () => pageAllowed(access) && canUseRDT();
-    if (!canSend()) return notify(setupHint);
-    const matches = matchSource(single, hidden);
+    const page = rdtPage;
+    const canSend = () => page === rdtPage && pageAllowed(access) && rdtBase && !rdtStale;
+    const interrupted = () => notify(page === rdtPage ? setupHint : 'Page changed. Review History and RDT before retrying.');
+    if (!canSend()) return interrupted();
+    const matches = matchSource(single, hidden, batch);
     if (!batch.length || batch.some(g => !matches(g) || rdtState(g) === 'sending')) {
       notify('Links changed or are already being sent. Review the selection.');
       return;
@@ -1045,11 +1110,11 @@
         const claim = {};
         let result = 'release';
         try {
-          if (!canSend()) return notify(setupHint);
+          if (!canSend()) return interrupted();
           if (canShare && !await reserve(job, false, claim, reviewed)) {
             return notify('Another tab has handled a selected link. Review its status.');
           }
-          if (!canSend()) return notify(setupHint);
+          if (!canSend()) return interrupted();
           if (job.some(group => !matches(group))) return notify('A selected link changed. Review the current page links.');
           result = 'unknown';
           try {
@@ -1057,9 +1122,13 @@
               () => canSend() && ownsClaim(claim) && job.every(matches), relay?.request);
             result = 'accepted';
             accepted += job.length;
+            if (accepted < batch.length && panel?.dialog.open && !panel.local && !rdtStale && panel.view === 'select') {
+              panel.hint.textContent = accepted + ' of ' + batch.length + ' links accepted. Keep this tab open.';
+            }
           } catch (error) {
-            if (error.apiCode === 'rejected') result = 'failed';
-            if (!canSend()) return notify(setupHint);
+            // Rejecting a repeat says nothing about the original delivery.
+            if (error.apiCode === 'rejected') result = resend ? 'release' : 'failed';
+            if (!canSend()) return interrupted();
             const advice = result === 'failed' ? ' Retry after correcting the problem.' : ' Check RDT before resending.';
             const progress = jobs.length > 1 ? accepted + ' of ' + batch.length + ' links accepted. Batch stopped. ' : '';
             return notify(progress + error.message + advice, undefined, true);
@@ -1074,7 +1143,7 @@
           finishClaim(claim, result);
         }
       }
-      if (!canSend()) return notify(setupHint);
+      if (!canSend()) return interrupted();
       notify('RDT accepted ' + accepted + (accepted === 1 ? ' link.' : ' links.'));
     } catch {
       notify('Batch stopped. Review History and RDT before retrying.', undefined, true);
@@ -1201,10 +1270,18 @@
     }
   }
 
+  // A partly dispatched source cannot be safely repeated in another tab.
+  // Only the owner knows which files remain. Keep file URLs in this page.
+  function pauseSource(group, remaining, claim, partial) {
+    group.files = remaining;
+    group.rd = 'paused';
+    group.pausedPrevious = partial ? { state: 'unknown', owner: claim.owner } : claim.previous?.get(group.localKey);
+    return remaining;
+  }
+
   async function showMultipleDownloads(popup, files, {
-    manual, sent = new Set(), failures = [], identity = currentOAuthGeneration(), valid
+    manual, sent = new Set(), failures = [], identity = currentOAuthGeneration(), valid, access = accessGeneration
   }) {
-    const access = accessGeneration;
     let cached = manual?.files;
     const current = () => !popup.closed && pageAllowed(access) && identity === currentOAuthGeneration() &&
       (manual ? manual.files === cached && findPair(manual) : valid());
@@ -1224,7 +1301,9 @@
         if (!only) cancelled = true;
         return;
       }
-      if (!current()) return stop();
+      // Automatic dispatch follows the render check synchronously. Manual
+      // clicks can arrive much later and must also be checked before reserving.
+      if (manual && !current()) return stop();
       const claim = {};
       let renewal;
       let reservedManual = false;
@@ -1250,7 +1329,7 @@
         const pending = actions.filter(a => (!only || a === only) && !sent.has(a.file.url));
         for (const [index, { file, state }] of pending.entries()) {
           if (popup.closed || cancelled) break;
-          if (!current() || !ownsClaim(claim)) return stop();
+          if (!current() || (manual && !ownsClaim(claim))) return stop();
           const frame = doc.createElement('iframe');
           frame.hidden = true;
           frame.referrerPolicy = 'no-referrer';
@@ -1272,18 +1351,16 @@
         start.textContent = 'Download remaining files';
         if (reservedManual) {
           const complete = sent.size === files.length;
+          const progressed = sent.size > before;
           if (manual.files !== cached || identity !== currentOAuthGeneration()) {
             manual.files = null;
             manual.rd = '';
-          } else if (sent.size > before) {
-            manual.rd = complete ? 'requested' : 'paused';
-            if (!complete) {
-              cached = manual.files = files.filter(file => !sent.has(file.url));
-              manual.pausedPrevious = claim.previous?.get(manual.localKey);
-            }
+          } else if (progressed) {
+            if (complete) manual.rd = 'requested';
+            else cached = pauseSource(manual, files.filter(file => !sent.has(file.url)), claim, true);
             record(manual, 'RD');
           } else manual.rd = previous;
-          finishClaim(claim, complete ? 'accepted' : 'release');
+          finishClaim(claim, complete ? 'accepted' : progressed ? 'unknown' : 'release');
           updateGroup(manual);
         }
       }
@@ -1294,8 +1371,8 @@
     for (const action of actions) {
       // A direct fallback for a browser-blocked request still needs a live source.
       const follow = event => {
-        if (event.isTrusted && sent.has(action.file.url) && pageAllowed(access) &&
-            identity === currentOAuthGeneration() && (manual ? current() : valid(true))) return;
+        if (event.isTrusted && sent.has(action.file.url) && (manual ? current() :
+            pageAllowed(access) && identity === currentOAuthGeneration() && valid(action.file))) return;
         event.preventDefault();
         if (event.isTrusted && manual && !sent.has(action.file.url) && !start.hidden) request(action);
       };
@@ -1311,12 +1388,16 @@
 
   function localState(group) {
     if (group.rd === 'unlocking') return group.rd;
-    const shared = recent.get(group.localKey)?.state;
+    const entry = recent.get(group.localKey);
+    const shared = entry?.state;
+    if (shared === 'unknown' && group.rd === 'paused' && sameResult(entry, group.pausedPrevious)) return 'paused';
     return shared === 'sending' ? 'unlocking' : shared === 'accepted' ? 'requested' : shared || group.rd;
   }
 
   function eligible(group, local) {
-    return local ? !['unlocking', 'requested', 'unknown', 'unlocked'].includes(localState(group)) : readyToSend(group);
+    if (!local) return readyToSend(group);
+    if (group.rd === 'paused' && group.pausedPrevious) return false;
+    return !['unlocking', 'requested', 'unknown', 'unlocked'].includes(localState(group));
   }
 
   function claimKey(group, local) {
@@ -1385,10 +1466,17 @@
     }, BUSY_MS / 2);
   }
 
+  function openDownloadPopup() {
+    let popup;
+    try { popup = window.open('', '_blank'); } catch { /* Same recovery as a blocked popup. */ }
+    if (popup) preparePopup(popup);
+    else notify('Allow popups on this site to download the files.', undefined, true);
+    return popup;
+  }
+
   async function openResults(group) {
-    const popup = window.open('', '_blank');
-    if (!popup) return notify('Allow popups and try opening the results again.', undefined, true);
-    preparePopup(popup);
+    const popup = openDownloadPopup();
+    if (!popup) return;
     try {
       await showMultipleDownloads(popup, group.files, { identity: group.identity, manual: group });
     } catch {
@@ -1408,7 +1496,7 @@
   async function downloadLocally(batch, { single = null, hidden = new Set(), reviewed = null, resume = false }) {
     const access = accessGeneration;
     if (!pageAllowed(access)) return;
-    const matches = matchSource(single, hidden);
+    const matches = matchSource(single, hidden, batch);
     if (!batch.length || batch.some(g => !matches(g) || localState(g) === 'unlocking')) {
       return notify('A link changed or is already being unlocked. Review the list.');
     }
@@ -1420,13 +1508,11 @@
     if (single && first.files && first.identity === currentOAuthGeneration()) return openResults(first);
     if (single && !eligible(first, true)) {
       reviewed = recent;
-      if (!window.confirm('This file was already requested or delivery is uncertain. Download again?')) return;
+      if (!window.confirm('This file was already requested or delivery is uncertain. Download again?') || !pageAllowed(access)) return;
     }
     if (!reviewed && batch.some(g => !eligible(g, true))) return notify('Review the updated local selection.');
-    if (!pageAllowed(access)) return;
-    const popup = window.open('', '_blank');
-    if (!popup) return notify('Allow popups on this site to download the files.', undefined, true);
-    preparePopup(popup);
+    const popup = openDownloadPopup();
+    if (!popup) return;
     const files = new Map();
     const failures = [];
     const completed = new Map();
@@ -1438,7 +1524,7 @@
     let identity;
     const sent = new Set();
     const requested = new Set();
-    let error;
+    const partial = new Set();
     for (const g of batch) {
       g.rd = 'unlocking';
       updateGroup(g, false);
@@ -1465,35 +1551,38 @@
           check();
           group.files = resolved.files;
           group.identity = identity;
-          completed.set(group, resolved.files);
+          completed.set(group, { files: resolved.files, cache: resolved.files });
           for (const file of resolved.files) files.set(file.url, file);
         } catch (reason) {
+          failed.add(group);
           if (single || popup.closed || /cancelled/i.test(reason.message) ||
               reason.status === 429 || !readOAuthSession().accessToken) throw reason;
           failures.push(describeLink(group));
-          failed.add(group);
         }
       }
       if (identity !== undefined) assertCurrentOAuthOperation(identity);
-      const valid = (fallback = false) => {
-        for (const [group, original] of completed) {
-          if (!matches(group) || (fallback && group.files !== original)) return false;
+      const valid = fallback => {
+        // Dispatch checks the whole batch. A manual fallback is tied to its
+        // own original source, even if another part was paused or reset.
+        for (const [group, result] of completed) {
+          if (fallback) {
+            if (result.files.includes(fallback) && group.files === result.cache && matches(group)) return true;
+          } else if (!matches(group)) return false;
         }
-        return fallback || ownsClaim(claim);
+        return !fallback && ownsClaim(claim);
       };
-      if (!pageAllowed(access) || popup.closed || !valid()) throw new RequestError('Download cancelled or link changed.');
       if (single && files.size === 1) {
+        if (!pageAllowed(access) || popup.closed || !valid()) throw new RequestError('Download cancelled or link changed.');
         popup.location.href = files.keys().next().value;
         first.files = null;
         requested.add(first);
       } else {
         await showMultipleDownloads(popup, single ? first.files : [...files.values()], {
-          manual: single && first, sent, failures, identity, valid
+          manual: single && first, sent, failures, identity, valid, access
         });
       }
-      if (failures.length) notify(failures.length + ' could not be unlocked. Retry them from History.', undefined, true);
+      if (failures.length) notify(failures.length + ' could not be unlocked. Review History and reset protected links before retrying.', undefined, true);
     } catch (reason) {
-      error = reason;
       try { popup.close(); } catch { /* Nothing to close. */ }
       notify('Real-Debrid could not unlock this link.\n\n' + reason.message,
         completed.size ? 'Download interrupted. Return to Page links to continue.' :
@@ -1507,24 +1596,26 @@
         const previous = previousState.get(group);
         const resolved = completed.get(group);
         if (resolved) {
-          const remaining = resolved.filter(file => !sent.has(file.url));
+          const remaining = resolved.files.filter(file => !sent.has(file.url));
           if (!remaining.length) requested.add(group);
+          else if (remaining.length < resolved.files.length) partial.add(group);
           group.rd = requested.has(group) ? 'requested' : 'unlocked';
           if (group.identity !== generation || (!single && !group.files)) {
             group.files = null;
             group.rd = '';
           } else if (!single && remaining.length) {
-            group.files = remaining;
-            group.rd = 'paused';
-            group.pausedPrevious = claim.previous?.get(group.localKey);
+            resolved.cache = pauseSource(group, remaining, claim, partial.has(group));
             paused++;
           }
-        } else if ((reviewed && previous) || previous === 'paused') group.rd = previous;
-        else group.rd = failed.has(group) || error ? 'failed' : previous;
+        } else if (!failed.has(group)) {
+          group.rd = previous;
+          continue;
+        } else group.rd = (reviewed && previous) || previous === 'paused' ? previous : 'failed';
         record(group, 'RD');
       }
       finishClaim(claim, 'accepted', [...requested]);
-      finishClaim(claim, 'release', batch.filter(g => !requested.has(g)));
+      finishClaim(claim, 'unknown', [...partial]);
+      finishClaim(claim, 'release', batch.filter(g => !requested.has(g) && !partial.has(g)));
       if (paused) notify('Batch paused. Continue the remaining downloads from Page links.');
       for (const group of batch) {
         updateGroup(group, false);
@@ -1613,8 +1704,7 @@
   function renderPair(pair) {
     pair.container.hidden = suspended || display === 'hidden';
     labelButton(pair.rd, 'RD', pair.group, display === 'compact');
-    pair.rdt.hidden = !rdtBase;
-    if (rdtBase) labelButton(pair.rdt, 'RDT', pair.group, display === 'compact');
+    if (pair.rdt) labelButton(pair.rdt, 'RDT', pair.group, display === 'compact');
   }
 
   function updateGroup(group, refresh = true) {
@@ -1669,12 +1759,13 @@
     const group = groupFor(url);
     const pair = { container, link, group };
     pair.rd = actionButton(pair);
-    pair.rdt = actionButton(pair);
+    if (rdtBase) pair.rdt = actionButton(pair);
     group.pairs.add(pair);
     injectedControls.set(link, pair);
     owners.set(container, pair);
     renderPair(pair);
-    container.append(pair.rd, pair.rdt);
+    container.append(pair.rd);
+    if (pair.rdt) container.append(pair.rdt);
     link.after(container);
   }
 
@@ -1746,6 +1837,12 @@
           continue;
         }
         if (owners.has(mutation.target)) continue;
+        // A text node inserted between an anchor and its controls has no subtree to scan.
+        const pair = injectedControls.get(mutation.previousSibling);
+        if (pair && pair.container.isConnected && pair.link.nextSibling !== pair.container) {
+          pendingRemovedLinks.add(pair.link);
+          scheduleFlush();
+        }
         mutation.addedNodes.forEach(scheduleRoot);
         mutation.removedNodes.forEach(scheduleRemovedRoot);
       }
@@ -1779,6 +1876,7 @@
       }
       ${pairSelector} > button > svg{display:block;flex:none;position:static;width:15px;height:15px;pointer-events:none}
       ${pairSelector} > button:first-child{background:light-dark(#eff5ff,#263952)}
+      ${pairSelector} > button:only-child{border-radius:8px}
       ${pairSelector} > button+button{border-radius:0 8px 8px 0;margin-left:-1px;color:light-dark(#006654,#80e2c8)}
       ${pairSelector} > button:is([data-status=accepted],[data-status=unlocked],[data-status=files]){
         color:light-dark(#006048,#88edcf);background:light-dark(#e7faf3,#123b34)}
@@ -1842,6 +1940,7 @@
     .file.archive{background:light-dark(#fff1db,#462d16);color:var(--warn)}
     .actions button:first-child{color:var(--blue);background:light-dark(#eff5ff,#263952);border-radius:9px 0 0 9px}
     .actions button+button{color:var(--green);border-radius:0 9px 9px 0;margin-left:-1px}
+    .actions button:only-child{border-radius:9px}
     .actions button:focus-visible{z-index:1}
     .actions button:is([data-status=failed],[data-status=unknown]){color:var(--warn)}
     .primary{background:var(--ink);color:var(--surface);padding:10px 15px;border:0}
@@ -2004,9 +2103,10 @@
       const current = loaderRelease(scriptInfo());
       if (current && compareInstallations(current, installed) > 0) installed = current;
       const saved = readLoaderRelease();
-      if (saved && compareInstallations(saved, installed) > 0) installed = saved;
+      // An undated intermediate version must not displace a verified downgrade.
+      if (saved && compareInstallations(saved, runningLoader) > 0 && compareInstallations(saved, installed) > 0) installed = saved;
     } catch { /* The version hint is optional when storage is unavailable. */ }
-    if (installed.version !== runningLoader.version && compareInstallations(installed, runningLoader) > 0) {
+    if (installed.version !== runningLoader.version) {
       notice = 'Loader ' + installed.version + ' installed · Reload this tab to use it.';
     }
     if (!notice && !canCheckLoader) {
@@ -2085,6 +2185,7 @@
     }));
     row('Supported hosts', describeHostCache(), command('Refresh', refreshHosts));
     const status = loader?.getStatus?.();
+    panel.coreStatus = status;
     if (canCheckLoader) {
       panel.checkLoader = command('Check loader now', () => checkPublishedLoader(true));
       focusKeys.set(panel.checkLoader, 'checkLoader');
@@ -2240,7 +2341,11 @@
       const suffix = part ? 'part.' + part[3] : volume[2] + '.volume';
       return { stem, key: (stem + '.' + suffix).toLowerCase(), number, parent: path.slice(0, start) };
     };
-    return parse(tail) || parse(describeLink(group, url));
+    const fromPath = parse(tail);
+    if (fromPath) return fromPath;
+    const label = describeLink(group, url);
+    const fromLabel = parse(label);
+    return fromLabel && { ...fromLabel, label };
   }
 
   const PATH_WARNING = 'Parts use different folders, file IDs or server names. Check that they belong to the same archive.';
@@ -2294,6 +2399,18 @@
     return bundles;
   }
 
+  // Opaque host URLs may rely entirely on the current anchor labels for part numbers.
+  // Recheck the ordered set after confirmation, including changes not seen by the observer.
+  function reviewedBundle(bundle, batch) {
+    const current = organizeLinks(pageLinks()).find(b => b.host === bundle.host && b.key === bundle.key);
+    if (current && !current.warning && current.items.length === bundle.items.length &&
+        current.items.every(({ group, part }, i) => group === bundle.items[i].group && part === bundle.items[i].part) &&
+        batch.every(g => findPair(g, false))) return true;
+    refreshPanel();
+    notify('Archive links changed. Review the parts and try again.');
+    return false;
+  }
+
   function downloadAgain(bundle) {
     const { host, name, links } = bundle;
     const reviewed = recent;
@@ -2301,13 +2418,7 @@
     const caution = uncertain ? 'A previous request is uncertain. Check Downloads first.\n\n' : '';
     if (!window.confirm(pathCaution([bundle]) + caution + 'Download all ' + links.length + ' parts of ' + name +
         ' from ' + host + ' locally again?\n\nThis includes previously requested parts and may create duplicate files.')) return;
-    const current = organizeLinks(pageLinks()).find(b => b.host === host && b.key === bundle.key);
-    if (!current || current.warning || current.links.length !== links.length ||
-        current.links.some((g, i) => g !== links[i] || !findPair(g, false))) {
-      refreshPanel();
-      return notify('Archive links changed. Review the parts and try again.');
-    }
-    void downloadLocally(links, { reviewed });
+    if (reviewedBundle(bundle, links)) void downloadLocally(links, { reviewed });
   }
 
   function renderBundles(body, bundles, selected, visibleLinks) {
@@ -2322,7 +2433,9 @@
       const total = items.length;
       const label = total + (name ? total === 1 ? ' part' : ' parts' : total === 1 ? ' link' : ' links');
       const info = metadata(host + ' · ' + label, name || 'Other links');
-      const warnings = [warning, bundle.mixedParents && PATH_WARNING].filter(Boolean);
+      const hidden = name && items.filter(item => !visibleLinks.has(item.group)).map(item => item.part);
+      const skip = hidden?.length ? 'Shortcuts skip hidden parts ' + hidden.join(', ') + '.' : '';
+      const warnings = [warning, bundle.mixedParents && PATH_WARNING, skip].filter(Boolean);
       if (warnings.length) info.append(element('div', 'warn state', warnings.join(' · ')));
       const picked = selected.size && bundle.links.filter(group => selected.has(group)).length;
       if (picked) {
@@ -2345,8 +2458,9 @@
         const batch = resume ? paused : available;
         const verb = resume ? 'Resume ' : local ? 'Download ' : 'Send ';
         const send = command(batch.length ? verb + batch.length : 'Skipped', () => {
-          if (!window.confirm(pathCaution([bundle]) + verb + batch.length + ' visible, available links from ' + host +
+          if (!window.confirm(pathCaution([bundle]) + (skip ? skip + '\n\n' : '') + verb + batch.length + ' visible, available links from ' + host +
             (name ? ' for ' + name : '') + (local ? ' locally via Real-Debrid?' : ' to RDT?'))) return;
+          if (!reviewedBundle(bundle, batch)) return;
           if (local) void downloadLocally(batch, { resume });
           else void sendGroups(batch);
         }, 'primary');
@@ -2455,7 +2569,7 @@
         }
       } else {
         const actions = element('div', 'actions');
-        for (const action of ['RD', 'RDT']) {
+        for (const action of rdtBase ? ['RD', 'RDT'] : ['RD']) {
           const button = command('', () => runFromPanel(group, action));
           labelButton(button, action, group, display === 'compact');
           focusKeys.set(button, action + group.url);
@@ -2529,6 +2643,8 @@
 
   function openPanel(view = 'quick') {
     if (!panel || !pageAllowed()) return;
+    // Sync before rendering. Reading host state inside preferences can re-enter the renderer.
+    if (view === 'settings') syncSupportedHosts();
     panel.view = view;
     if (view === 'select') {
       panel.chosen.clear();
@@ -2650,6 +2766,8 @@
       openPanel(event.code === 'KeyS' ? 'select' : 'quick');
     });
     window.addEventListener('pageshow', () => {
+      if (!pageAllowed()) return;
+      syncSupportedHosts();
       const mode = readDisplay();
       if (display !== mode) setMode(mode, false);
       if (canShare) syncRecent(false, true);
@@ -2672,11 +2790,18 @@
           if (canCheckLoader) GM_addValueChangeListener(STORAGE.publishedLoader, refreshLoaderNotice);
         } catch { /* Recheck Settings on focus if notifications are unavailable. */ }
       }
-      window.addEventListener('focus', refreshLoaderNotice);
-      document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) refreshLoaderNotice();
-      });
     }
+    const onReturn = () => {
+      if (document.hidden || !pageAllowed()) return;
+      syncSupportedHosts();
+      if (!panel.dialog.open || panel.view !== 'settings') return;
+      const status = loader?.getStatus?.();
+      if (status?.available !== panel.coreStatus?.available || status?.lastSuccess !== panel.coreStatus?.lastSuccess) {
+        refreshPanel();
+      } else refreshLoaderNotice();
+    };
+    window.addEventListener('focus', onReturn);
+    document.addEventListener('visibilitychange', onReturn);
     if (typeof GM_addValueChangeListener === 'function') {
       GM_addValueChangeListener(STORAGE.oauthGeneration, () => {
         const generation = currentOAuthGeneration();

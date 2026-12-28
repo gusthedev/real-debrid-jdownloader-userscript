@@ -729,7 +729,7 @@ test('refresh failures retain the entire session and allow a later retry without
         const link = createAnchorWrapper('https://files.example/a');
         let refreshAttempts = 0;
         const harness = createHarness({
-          storage: saved, links: [link],
+          storage: saved, links: [link], immediateTimers: true,
           requestHandler(request) {
             if (request.url.endsWith('/unrestrict/link')) {
               if (request.headers.Authorization === 'Bearer saved-access-token') {
@@ -801,6 +801,8 @@ test('a definitive bad refresh token clears all OAuth values and permits device 
           await settle();
 
           await clickRealDebrid(link);
+          // The refresh reservation and device polling each yield to a timer.
+          await tick();
           assert.equal(deviceRequests, 1);
           assert.equal(harness.storage.get('rdOauthClientId'), 'new-client-id');
           assert.equal(harness.storage.get('rdOauthClientSecret'), 'new-client-secret');
@@ -874,7 +876,7 @@ async function finishAuthorization(harness, codeIndex = 0, credentialsIndex = 0,
 
 test('disconnect prevents a shared pending refresh from restoring credentials or unlocking links', async () => {
   const links = [createAnchorWrapper('https://files.example/a'), createAnchorWrapper('https://files.example/b')];
-  const harness = createHarness({ storage: oauthSession(), links });
+  const harness = createHarness({ storage: oauthSession(), links, immediateTimers: true });
   await settle();
   await Promise.all(links.map(clickRealDebrid));
   const refresh = await pendingRequest(harness, '/token');
@@ -1071,20 +1073,104 @@ test('disconnect in another tab supersedes pending authorization and permits a n
   assert.match(first.alerts.at(-1), /cancelled/);
 });
 
+test('late API 401 reuses a newer token from the same session without another refresh', async () => {
+  const link = createAnchorWrapper('https://files.example/a');
+  const h = createHarness({ storage: oauthSession(true), links: [link], immediateTimers: true });
+  await clickRealDebrid(link);
+  const original = await pendingRequest(h, '/unrestrict/link');
+  h.storage.set('rdOauthAccessToken', 'new-token');
+  h.storage.set('rdOauthRefreshToken', 'rotated');
+  respondJson(original, 401, { error_code: 8 });
+  const retry = await pendingRequest(h, '/unrestrict/link', 1);
+  assert.equal(h.requests.length, 2);
+  assert.equal(retry.headers.Authorization, 'Bearer new-token');
+  respondJson(retry, 200, { download: 'https://files.example/download' });
+  await settle();
+  assert.equal(h.storage.get('rdOauthRefreshToken'), 'rotated');
+});
+
+test('a refresh claim cannot outlive its source, block recovery or expose credentials', async () => {
+  const link = createAnchorWrapper('https://files.example/a');
+  const timers = [];
+  const h = createHarness({ storage: oauthSession(), links: [link], setTimeout: callback => timers.push(callback) });
+  await clickRealDebrid(link);
+  const key = 'rdOauthRefreshLease';
+  const lease = h.storage.get(key);
+  assert.deepEqual(Object.keys(lease).sort(), ['generation', 'owner', 'until']);
+  assert.doesNotMatch(JSON.stringify(lease), /saved-|files\.example/);
+  h.popups[0].closed = true;
+  timers.shift()();
+  await settle();
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.storage.has(key), false);
+  h.storage.set(key, { ...lease, until: Date.now() - 1 });
+  await clickRealDebrid(link);
+  timers.shift()();
+  const refresh = await pendingRequest(h, '/token');
+  refresh.onerror();
+  await settle();
+  assert.equal(h.storage.has(key), false);
+});
+
+test('a tab waiting for a refresh stops on disconnect or expiry without reusing the old token', async t => {
+  for (const disconnect of [true, false]) await t.test(disconnect ? 'disconnect' : 'expiry', async () => {
+    const link = createAnchorWrapper('https://files.example/a');
+    const timers = [];
+    const options = { storage: oauthSession(), now: Date.now(), links: [link], setTimeout: fn => timers.push(fn) };
+    const h = createHarness(options);
+    const key = 'rdOauthRefreshLease';
+    h.storage.set(key, { generation: '', owner: 'peer', until: options.now + 24000 });
+    await clickRealDebrid(link);
+    assert.equal(h.requests.length, 0);
+    if (disconnect) {
+      const logout = h.menuCommands.get(disconnectCommand)();
+      respondJson(await pendingRequest(h, '/disable_access_token'), 204, null);
+      await logout;
+    } else options.now += 26000;
+    timers.shift()();
+    await settle();
+    assert.equal(timers.length, 0);
+    assert.equal(h.requests.length, disconnect ? 1 : 0);
+    assert.equal(h.storage.get(key).owner, 'peer');
+    assert.equal(h.popups[0].closed, true);
+    if (disconnect) assertDisconnected(h);
+    else assert.equal(h.storage.get('rdOauthRefreshToken'), 'saved-refresh-token');
+  });
+});
+
+test('a competing refresh that lost ownership cannot erase credentials before a successful rotation', async () => {
+  const link = createAnchorWrapper('https://files.example/a');
+  const h = createHarness({ storage: oauthSession(), links: [link], immediateTimers: true });
+  await clickRealDebrid(link);
+  const request = await pendingRequest(h, '/token');
+  const key = 'rdOauthRefreshLease';
+  const peer = { ...h.storage.get(key), owner: 'peer' };
+  h.storage.set(key, peer);
+  respondJson(request, 401, { error_code: 8 });
+  await settle();
+  assert.equal(h.requests.length, 1);
+  assert.deepEqual(h.storage.get(key), peer);
+  assert.equal(h.storage.get('rdOauthRefreshToken'), 'saved-refresh-token');
+});
+
 test('overlapping refreshes in different tabs cannot overwrite or invalidate a newer session', async t => {
   for (const invalid of [false, true]) {
     await t.test(invalid ? 'late bad-token response' : 'late success', async () => {
       const firstLink = createAnchorWrapper('https://files.example/a');
       const secondLink = createAnchorWrapper('https://files.example/b');
-      const first = createHarness({ storage: oauthSession(), links: [firstLink] });
-      const second = createHarness({ sharedStorage: first.storage, links: [secondLink] });
+      const first = createHarness({ storage: oauthSession(), links: [firstLink], immediateTimers: true });
+      const second = createHarness({ sharedStorage: first.storage, links: [secondLink], immediateTimers: true });
       await settle();
-      await Promise.all([clickRealDebrid(firstLink), clickRealDebrid(secondLink)]);
+      await clickRealDebrid(firstLink);
+      // Model delayed storage propagation, so both refresh requests get out.
+      assert.ok(first.storage.delete('rdOauthRefreshLease'));
+      await clickRealDebrid(secondLink);
       respondJson(await pendingRequest(first, '/token'), 200, {
         access_token: 'current-token', refresh_token: 'current-refresh', expires_in: 3600
       });
       await settle();
       const saved = new Map(first.storage);
+      assert.ok(saved.delete('rdOauthRefreshLease'));
       const late = await pendingRequest(second, '/token');
       if (invalid) respondJson(late, 401, { error_code: 8 });
       else respondJson(late, 200, { access_token: 'stale-token', refresh_token: 'stale-refresh', expires_in: 3600 });
