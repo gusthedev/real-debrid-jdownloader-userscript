@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      8.0.3
+// @version      8.0.4
 // @description  Adds Real-Debrid OAuth and verified RDT controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '8.0.3';
+  const CORE_VERSION = '8.0.4';
   const loader = globalThis.RD_JD_LOADER;
   // Tampermonkey runs the loader, which evaluates this core in the same scope.
   const scriptInfo = () => typeof GM_info !== 'undefined' && GM_info?.script;
@@ -2006,7 +2006,7 @@
       const saved = readLoaderRelease();
       if (saved && compareInstallations(saved, installed) > 0) installed = saved;
     } catch { /* The version hint is optional when storage is unavailable. */ }
-    if (compareVersions(installed, runningLoader) > 0) {
+    if (installed.version !== runningLoader.version && compareInstallations(installed, runningLoader) > 0) {
       notice = 'Loader ' + installed.version + ' installed · Reload this tab to use it.';
     }
     if (!notice && !canCheckLoader) {
