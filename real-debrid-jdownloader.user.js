@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Real-Debrid OAuth + JDownloader (Shared Core)
 // @namespace    shared.real-debrid.jdownloader
-// @version      8.0.5
+// @version      8.0.6
 // @description  Adds Real-Debrid OAuth and verified RDT controls beside supported host links using loader-provided configuration.
 // @match        *://*/*
 // @exclude      *://mdblist.com/*
@@ -24,7 +24,7 @@
 (function () {
   'use strict';
 
-  const CORE_VERSION = '8.0.5';
+  const CORE_VERSION = '8.0.6';
   const loader = globalThis.RD_JD_LOADER;
   // Tampermonkey runs the loader, which evaluates this core in the same scope.
   const scriptInfo = () => typeof GM_info !== 'undefined' && GM_info?.script;
@@ -67,7 +67,8 @@
     refreshToken: 'rdOauthRefreshToken',
     accessTokenExpiresAt: 'rdOauthAccessTokenExpiresAt',
     oauthGeneration: 'rdOauthSessionGeneration',
-    oauthRefresh: 'rdOauthRefreshLease'
+    oauthRefresh: 'rdOauthRefreshLease',
+    unsentRefresh: 'rdOauthUnsentRefresh'
   });
 
   const OAUTH_STORAGE_KEYS = [
@@ -111,7 +112,7 @@
   let accessGeneration = 0;
 
   let oauthConnectionPromise = null;
-  let oauthRefreshPromise = null;
+  let oauthRefresh = null;
   let oauthSessionGeneration = '';
   const pendingRoots = new Set();
   const pendingRemovedLinks = new Set();
@@ -295,15 +296,13 @@
     if (generation !== oauthSessionGeneration) {
       oauthSessionGeneration = generation;
       oauthConnectionPromise = null;
-      oauthRefreshPromise = null;
+      oauthRefresh = null;
     }
     return generation;
   }
 
-  function assertCurrentOAuthOperation(generation, session = null) {
-    const current = session ? readOAuthSession() : null;
-    if (generation !== currentOAuthGeneration()
-        || (session && Object.keys(session).some(key => session[key] !== current[key]))) {
+  function assertCurrentOAuthOperation(generation, sameSession = true) {
+    if (generation !== currentOAuthGeneration() || !sameSession) {
       throw new RequestError('The Real-Debrid operation was cancelled because the OAuth session changed. Try again to reconnect.');
     }
   }
@@ -532,9 +531,40 @@
     return error instanceof RequestError && [400, 401, 403].includes(error.status) && error.apiCode === 8;
   }
 
-  // Refresh tokens can rotate. Let a competing tab finish before using the
-  // same token. Only the non-secret session generation and lease are shared.
-  async function renewOAuthSession(generation, session, check) {
+  // A rotation replaces tokens, never the login. A late response may use the
+  // winner's token but must not overwrite it or clear any changed credentials.
+  function rotatedAccessToken(generation, session, observing = false) {
+    const current = readOAuthSession();
+    const sameClient = current.clientId === session.clientId && current.clientSecret === session.clientSecret;
+    const rotated = current.refreshToken && current.accessToken && current.accessToken !== session.accessToken &&
+      Number.isFinite(current.expiresAt) && current.expiresAt > Date.now();
+    // A waiter can observe a partial write. A writer needs an exact snapshot.
+    const unchanged = current.accessToken === session.accessToken && current.refreshToken === session.refreshToken &&
+      current.expiresAt === session.expiresAt;
+    assertCurrentOAuthOperation(generation, sameClient && (observing || rotated || unchanged));
+    return rotated ? current.accessToken : null;
+  }
+
+  // Only a live caller may start a refresh. Each unlock still checks its own
+  // source, popup, page access and reservation immediately before sending.
+  function requireRefreshCaller(checks, owner) {
+    for (const [index, check] of checks.entries()) {
+      try {
+        check();
+        return;
+      } catch (error) {
+        if (!(error instanceof RequestError)) throw error;
+        if (index === checks.length - 1) {
+          // An absent lease alone cannot distinguish cancellation from a
+          // timeout after submission. Identify only this unsent reservation.
+          GM_setValue(STORAGE.unsentRefresh, owner);
+          throw error;
+        }
+      }
+    }
+  }
+
+  async function renewOAuthSession(generation, session, checks) {
     const key = STORAGE.oauthRefresh;
     const lifetime = REQUEST_TIMEOUT + 5000;
     const owner = operationId();
@@ -544,28 +574,35 @@
       const remaining = lease?.until - Date.now();
       return lease?.generation === generation && remaining > 0 && remaining <= lifetime ? lease.owner : null;
     };
-    try {
-      if (!activeOwner()) {
-        GM_setValue(key, { generation, owner, until });
-        await delay(100); // Allow simultaneous claims to propagate.
+    async function waitForRotation(peer) {
+      let released = false;
+      while (true) {
+        const token = rotatedAccessToken(generation, session, true);
+        if (token) return token;
+        const remaining = until - Date.now();
+        if (remaining <= 0) break;
+        const active = activeOwner();
+        if (!active) {
+          // A release can arrive before the credential writes. Recheck once.
+          if (peer && !GM_getValue(key, null) && GM_getValue(STORAGE.unsentRefresh, null) === peer) {
+            return rotatedAccessToken(generation, session) || claimAndRefresh();
+          }
+          if (released) break;
+        }
+        released = !active;
+        if (active && peer !== active) peer = null;
+        await delay(Math.min(250, remaining));
       }
-      let active = activeOwner();
-      // Only a contending refresh waits. A closed tab cannot block later attempts.
-      while (active && active !== owner && Date.now() < until) {
-        assertCurrentOAuthOperation(generation);
-        await delay(250);
-        active = activeOwner();
-      }
-      assertCurrentOAuthOperation(generation);
-      check();
-      if (active !== owner) {
-        const next = readOAuthSession();
-        if (next.clientId === session.clientId && next.clientSecret === session.clientSecret &&
-            next.accessToken && next.expiresAt > Date.now() &&
-            (next.accessToken !== session.accessToken || next.expiresAt !== session.expiresAt)) return next.accessToken;
-        throw new RequestError('Another tab could not finish refreshing Real-Debrid. Try again.');
-      }
-      assertCurrentOAuthOperation(generation, session);
+      throw new RequestError('Another tab could not finish refreshing Real-Debrid. Try again.');
+    }
+    async function claimAndRefresh() {
+      GM_setValue(key, { generation, owner, until });
+      await delay(100); // Allow simultaneous claims to propagate.
+      const active = activeOwner();
+      if (active !== owner) return waitForRotation(active);
+      requireRefreshCaller(checks, owner);
+      const rotated = rotatedAccessToken(generation, session);
+      if (rotated) return rotated;
       try {
         const tokens = await postOAuthToken({
           client_id: session.clientId,
@@ -573,16 +610,19 @@
           code: session.refreshToken,
           grant_type: RD_DEVICE_GRANT
         });
-        assertCurrentOAuthOperation(generation, session);
-        return saveOAuthSession(session, tokens);
+        return rotatedAccessToken(generation, session) || saveOAuthSession(session, tokens);
       } catch (error) {
-        assertCurrentOAuthOperation(generation, session);
-        if (isInvalidOAuthRefresh(error)) {
-          if (activeOwner() !== owner) throw new RequestError('Refresh cancelled. Another tab may have rotated the session.');
-          clearOAuthSession();
-        }
+        assertCurrentOAuthOperation(generation);
+        if (activeOwner() !== owner) return waitForRotation();
+        const winner = rotatedAccessToken(generation, session);
+        if (winner) return winner;
+        if (isInvalidOAuthRefresh(error)) clearOAuthSession();
         throw new RequestError(`The Real-Debrid OAuth session could not be refreshed: ${error.message}`, error.status, error.apiCode);
       }
+    }
+    const peer = activeOwner();
+    try {
+      return await (peer ? waitForRotation(peer) : claimAndRefresh());
     } finally {
       if (GM_getValue(key, null)?.owner === owner) GM_deleteValue(key);
     }
@@ -590,7 +630,10 @@
 
   function refreshOAuthAccessToken(check, rejectedToken) {
     const generation = currentOAuthGeneration();
-    if (oauthRefreshPromise) return oauthRefreshPromise;
+    if (oauthRefresh) {
+      oauthRefresh.checks.push(check);
+      return oauthRefresh.promise;
+    }
     const session = readOAuthSession();
     if (!session.clientId || !session.clientSecret || !session.refreshToken) {
       return Promise.reject(new RequestError('Real-Debrid is not connected.'));
@@ -598,12 +641,13 @@
     // A delayed 401 can refer to the token another tab has already replaced.
     if (rejectedToken && session.accessToken && session.accessToken !== rejectedToken &&
         session.expiresAt > Date.now()) return Promise.resolve(session.accessToken);
-    const refresh = renewOAuthSession(generation, session, check)
+    const refresh = { checks: [check] };
+    refresh.promise = renewOAuthSession(generation, session, refresh.checks)
       .finally(() => {
-        if (oauthRefreshPromise === refresh) oauthRefreshPromise = null;
+        if (oauthRefresh === refresh) oauthRefresh = null;
       });
-    oauthRefreshPromise = refresh;
-    return refresh;
+    oauthRefresh = refresh;
+    return refresh.promise;
   }
 
   async function getValidAccessToken(reconnect, check) {
