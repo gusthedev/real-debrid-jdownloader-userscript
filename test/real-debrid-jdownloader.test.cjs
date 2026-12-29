@@ -1089,6 +1089,36 @@ test('late API 401 reuses a newer token from the same session without another re
   assert.equal(h.storage.get('rdOauthRefreshToken'), 'rotated');
 });
 
+for (const unauthorized of [false, true]) {
+  test('refresh handoff keeps the second download when the first closes during ' +
+      (unauthorized ? '401 recovery' : 'expiry recovery'), async () => {
+    const links = ['a', 'b'].map(name => createAnchorWrapper('https://files.example/' + name));
+    const timers = [];
+    const h = createHarness({ storage: oauthSession(unauthorized), links, setTimeout: fn => timers.push(fn) });
+    await Promise.all(links.map(clickRealDebrid));
+    if (unauthorized) {
+      assert.equal(h.requests.length, 2);
+      for (const request of h.requests) respondJson(request, 401, { error_code: 8 });
+      await settle();
+    }
+    assert.equal(timers.length, 1, 'both callers share one pending refresh');
+    h.popups[0].closed = true;
+    timers.shift()();
+    const refresh = await pendingRequest(h, '/token');
+    respondJson(refresh, 200, { access_token: 'fresh', refresh_token: 'rotated', expires_in: 3600 });
+    const unlock = await pendingRequest(h, '/unrestrict/link', unauthorized ? 2 : 0);
+    assert.equal(h.requests.length, unauthorized ? 4 : 2);
+    assert.equal(unlock.headers.Authorization, 'Bearer fresh');
+    assert.equal(new URLSearchParams(unlock.data).get('link'), links[1].href);
+    respondJson(unlock, 200, { download: 'https://files.example/result' });
+    await settle();
+    assert.equal(h.popups[0].location.href, '');
+    assert.equal(h.popups[1].location.href, 'https://files.example/result');
+    assert.equal(h.storage.get('rdOauthRefreshToken'), 'rotated');
+    assert.equal(h.storage.has('rdOauthRefreshLease'), false);
+  });
+}
+
 test('a refresh claim cannot outlive its source, block recovery or expose credentials', async () => {
   const link = createAnchorWrapper('https://files.example/a');
   const timers = [];
@@ -1138,10 +1168,124 @@ test('a tab waiting for a refresh stops on disconnect or expiry without reusing 
   });
 });
 
-test('a competing refresh that lost ownership cannot erase credentials before a successful rotation', async () => {
+test('refresh handoff lets a waiting tab take over an explicitly unsent refresh', async () => {
+  const first = createAnchorWrapper('https://files.example/a');
+  const second = createAnchorWrapper('https://files.example/b');
+  const timers = [];
+  const setTimeout = fn => timers.push(fn);
+  const a = createHarness({ storage: oauthSession(), links: [first], setTimeout });
+  const b = createHarness({ sharedStorage: a.storage, links: [second], setTimeout });
+  await clickRealDebrid(first);
+  await clickRealDebrid(second);
+  a.popups[0].closed = true;
+  for (let i = 0; i < 4 && timers.length; i++) {
+    timers.shift()();
+    await settle();
+  }
+  assert.equal(a.requests.length, 0);
+  const refresh = await pendingRequest(b, '/token');
+  assert.equal(new URLSearchParams(refresh.data).get('code'), 'saved-refresh-token');
+  respondJson(refresh, 200, { access_token: 'winner', refresh_token: 'rotated', expires_in: 3600 });
+  const unlock = await pendingRequest(b, '/unrestrict/link');
+  assert.equal(unlock.headers.Authorization, 'Bearer winner');
+  assert.equal(b.requests.length, 2);
+  respondJson(unlock, 200, { download: second.href });
+  await settle();
+  assert.equal(b.popups[0].location.href, second.href);
+  assert.equal(b.storage.has('rdOauthRefreshLease'), false);
+});
+
+test('refresh handoff never replays a refresh after an ambiguous failure', async () => {
   const link = createAnchorWrapper('https://files.example/a');
-  const h = createHarness({ storage: oauthSession(), links: [link], immediateTimers: true });
+  const timers = [];
+  const key = 'rdOauthRefreshLease';
+  const h = createHarness({ storage: oauthSession(), links: [link], setTimeout: fn => timers.push(fn) });
+  h.storage.set(key, { generation: '', owner: 'peer', until: Date.now() + 20000 });
+  h.storage.set('rdOauthUnsentRefresh', 'unrelated-owner');
   await clickRealDebrid(link);
+  h.storage.delete(key);
+  for (let i = 0; i < 3 && timers.length; i++) {
+    timers.shift()();
+    await settle();
+  }
+  assert.equal(timers.length, 0);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.storage.get('rdOauthRefreshToken'), 'saved-refresh-token');
+  assert.equal(h.popups[0].closed, true);
+});
+
+for (const earlyToken of [false, true]) {
+  test('refresh handoff tolerates lease release before ' + (earlyToken ? 'expiry' : 'credentials'), async () => {
+    const link = createAnchorWrapper('https://files.example/a');
+    const timers = [];
+    const key = 'rdOauthRefreshLease';
+    const h = createHarness({ storage: oauthSession(), links: [link], setTimeout: fn => timers.push(fn) });
+    h.storage.set(key, { generation: '', owner: 'peer', until: Date.now() + 20000 });
+    await clickRealDebrid(link);
+    h.storage.delete(key);
+    if (earlyToken) h.storage.set('rdOauthAccessToken', 'peer-token');
+    timers.shift()();
+    await settle();
+    assert.equal(h.requests.length, 0);
+    assert.equal(timers.length, 1);
+    h.storage.set('rdOauthAccessToken', 'peer-token');
+    h.storage.set('rdOauthAccessTokenExpiresAt', Date.now() + 3600000);
+    timers.shift()();
+    const unlock = await pendingRequest(h, '/unrestrict/link');
+    assert.equal(unlock.headers.Authorization, 'Bearer peer-token');
+    assert.equal(h.requests.length, 1);
+    respondJson(unlock, 200, { download: link.href });
+    await settle();
+    assert.equal(h.popups[0].location.href, link.href);
+  });
+}
+
+test('refresh handoff uses a new token during the claim delay without sending a stale refresh', async () => {
+  const link = createAnchorWrapper('https://files.example/a');
+  const timers = [];
+  const h = createHarness({ storage: oauthSession(), links: [link], setTimeout: fn => timers.push(fn) });
+  await clickRealDebrid(link);
+  h.storage.set('rdOauthAccessToken', 'peer-token');
+  h.storage.set('rdOauthAccessTokenExpiresAt', Date.now() + 3600000);
+  timers.shift()();
+  const unlock = await pendingRequest(h, '/unrestrict/link');
+  assert.equal(unlock.headers.Authorization, 'Bearer peer-token');
+  assert.equal(h.requests.length, 1);
+  respondJson(unlock, 200, { download: link.href });
+  await settle();
+  assert.equal(h.popups[0].location.href, link.href);
+  assert.equal(h.storage.has('rdOauthRefreshLease'), false);
+});
+
+for (const change of ['generation', 'client', 'secret', 'expiry', 'refresh only', 'closed popup', 'changed link']) {
+  test('refresh handoff refuses a late result after ' + change, async () => {
+    const link = createAnchorWrapper('https://files.example/a');
+    const h = createHarness({ storage: oauthSession(), links: [link], immediateTimers: true });
+    await clickRealDebrid(link);
+    const pending = await pendingRequest(h, '/token');
+    if (change !== 'refresh only') h.storage.set('rdOauthAccessToken', 'peer-token');
+    if (change !== 'expiry') h.storage.set('rdOauthAccessTokenExpiresAt', Date.now() + 3600000);
+    h.storage.set('rdOauthRefreshToken', 'peer-refresh');
+    if (change === 'generation') h.storage.set('rdOauthSessionGeneration', 'reconnected');
+    if (change === 'client') h.storage.set('rdOauthClientId', 'other-client');
+    if (change === 'secret') h.storage.set('rdOauthClientSecret', 'other-secret');
+    if (change === 'closed popup') h.popups[0].closed = true;
+    if (change === 'changed link') link.setAttribute('href', 'https://files.example/changed');
+    respondJson(pending, 401, { error_code: 8 });
+    await settle();
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.popups[0].closed, true);
+    assert.equal(h.storage.get('rdOauthRefreshToken'), 'peer-refresh');
+    assert.equal(h.storage.has('rdOauthRefreshLease'), false);
+  });
+}
+
+test('refresh handoff waits for the winning tab after an early bad-token response', async () => {
+  const link = createAnchorWrapper('https://files.example/a');
+  const timers = [];
+  const h = createHarness({ storage: oauthSession(), links: [link], setTimeout: fn => timers.push(fn) });
+  await clickRealDebrid(link);
+  timers.shift()();
   const request = await pendingRequest(h, '/token');
   const key = 'rdOauthRefreshLease';
   const peer = { ...h.storage.get(key), owner: 'peer' };
@@ -1151,6 +1295,18 @@ test('a competing refresh that lost ownership cannot erase credentials before a 
   assert.equal(h.requests.length, 1);
   assert.deepEqual(h.storage.get(key), peer);
   assert.equal(h.storage.get('rdOauthRefreshToken'), 'saved-refresh-token');
+  h.storage.set('rdOauthAccessToken', 'winner');
+  h.storage.set('rdOauthRefreshToken', 'rotated');
+  h.storage.set('rdOauthAccessTokenExpiresAt', Date.now() + 3600000);
+  h.storage.delete(key);
+  assert.equal(timers.length, 1);
+  timers.shift()();
+  const unlock = await pendingRequest(h, '/unrestrict/link');
+  assert.equal(unlock.headers.Authorization, 'Bearer winner');
+  assert.equal(h.requests.length, 2);
+  respondJson(unlock, 200, { download: 'https://files.example/a' });
+  await settle();
+  assert.equal(h.storage.get('rdOauthRefreshToken'), 'rotated');
 });
 
 test('overlapping refreshes in different tabs cannot overwrite or invalidate a newer session', async t => {
@@ -1176,10 +1332,15 @@ test('overlapping refreshes in different tabs cannot overwrite or invalidate a n
       else respondJson(late, 200, { access_token: 'stale-token', refresh_token: 'stale-refresh', expires_in: 3600 });
       await settle();
       assert.deepEqual(first.storage, saved);
-      assert.equal(second.requests.length, 1, 'a superseded refresh must not fall back to authorization');
-      assert.match(second.alerts.at(-1), /cancelled/);
-      respondJson(await pendingRequest(first, '/unrestrict/link'), 200, { download: 'https://files.example/download' });
+      for (const h of [first, second]) {
+        assert.equal(h.requests.length, 2, 'use the winner without another refresh or authorization');
+        const unlock = await pendingRequest(h, '/unrestrict/link');
+        assert.equal(unlock.headers.Authorization, 'Bearer current-token');
+        respondJson(unlock, 200, { download: 'https://files.example/download' });
+      }
       await settle();
+      assert.deepEqual(second.alerts, []);
+      assert.equal(second.popups[0].location.href, 'https://files.example/download');
     });
   }
 });

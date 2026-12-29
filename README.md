@@ -74,7 +74,7 @@ Install the [standard loader](https://raw.githubusercontent.com/gusthedev/real-d
 
 ## Changes in open tabs
 
-After Tampermonkey updates the existing script and the shared core is cached, reload older tabs once to run **loader 1.4.5 and core 8.0.5** together. Both loader identities keep their existing settings and OAuth sessions. Earlier RDT records lack a server identity and expire without being assigned to a server. Check the RDT queue before repeating a recent send from an older version.
+After Tampermonkey updates the existing script and the shared core is cached, reload older tabs once to run **loader 1.4.5 and core 8.0.6** together. Both loader identities keep their existing settings and OAuth sessions. Earlier RDT records lack a server identity and expire without being assigned to a server. Check the RDT queue before repeating a recent send from an older version.
 
 - During a server change, the loader also checks whether the current tab is now an RDT admin page. Normal controls and requests stop there, including during initial startup. Safari’s dedicated worker still requires a matching server, tab identifier and job.
 - Adding an exclusion hides the controls and stops new requests on the domain and its subdomains as soon as the change is visible to that tab. A missing or invalid profile also blocks requests. The loader checks storage before starting the core and before sending requests. It rechecks on settings notifications, page restoration, focus and return to a visible tab. There is no polling.
@@ -125,7 +125,11 @@ You can leave popup blocking enabled. A successful connection updates the accoun
 
 Closing the authorization popup cancels any pending exchange. Closing a download tab or changing the source during a refresh stops the pending unlock but lets a rotated token finish saving. The device code must still be valid when the script receives credentials and when it saves the token response. If either response arrives at or after expiry, start a new connection. The previous session stays intact. Normal token refreshes use their own expiry rules.
 
-Tabs using the same installation coordinate token refreshes through `rdOauthRefreshLease`. It contains only a random owner, the non-secret session generation and an expiry. A competing tab waits up to 25 seconds for the current refresh and can reuse its rotated token. Coordination is best effort because Tampermonkey storage has no atomic lock. There is no idle polling.
+Downloads in the same tab share one refresh. Closing one popup or changing a link cancels only that download. Each remaining download checks its own source and permissions again before unlocking.
+
+Tabs using the same installation coordinate refreshes through `rdOauthRefreshLease`. A waiting tab can reuse a new, unexpired access token from the same login and client. Late replies cannot overwrite that token. If every local caller cancels before submission, `rdOauthUnsentRefresh` records only the random reservation ID. A tab waiting on that exact reservation can then take over. A missing or expired reservation alone never triggers a replay.
+
+Coordination is best effort because Tampermonkey can deliver storage changes separately. A waiting tab allows up to 25 seconds, including a short recheck after release. If the result is still unclear, retry the download. There is no idle polling.
 
 Every completed device authorization replaces the session identity, including a direct reconnect. An older unlock cannot retry against a replacement session. An incomplete device response cannot inherit the old client's refresh token. Only a refresh of the current session can reuse its existing refresh token.
 
